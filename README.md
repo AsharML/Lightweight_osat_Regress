@@ -3,6 +3,42 @@
 The launchers train and evaluate models for predicting the LASANA global
 rating score (GRS) from full-length left-camera recordings.
 
+## Quick start
+
+1. **Environment.** Use the paper environment (Python 3.12, PyTorch 2.10, CUDA).
+   On the lab machine this is the conda env `torch_n`:
+   `C:\Users\labuser\.conda\envs\torch_n\python.exe`. The system Python 3.13
+   lacks `fvcore` and cannot load X3D-XS. Install the package with
+   `pip install -e .` from the repository root, or run the launchers directly
+   (they add `src/` to the import path).
+2. **Data.** Point `--lasana-root` at the LASANA folder holding `Annotation/`
+   and the task folders (layout under [Setup](#setup)). On the lab machine:
+   `D:\Ashar\Majep\LASANA`.
+3. **Run an experiment** with one of the three launchers, each of which has
+   `--preset`, `--tasks`, `--seeds` and `--run-mode`:
+
+| Experiment | Launcher | Presets | Paper sections |
+|---|---|---|---|
+| Full-video sampling | `scripts/run_full_video.py` | `mean_fusion` (default), `direct`, `exemplar` | 2.3.1, 2.6.1 |
+| Fixed-count sampling | `scripts/run_fixed_count.py` (or `scripts/run_fixed_count.ps1`) | `direct` (default), `exemplar` | 2.3.2, 2.6.2 |
+| Duration OLS + visual residual | `scripts/run_duration_residual.py` | `direct` (default), `exemplar` | 2.6.3 |
+
+   Run fixed count before the residual experiment: the residual trainer
+   reads the fixed-count frame cache.
+4. **Results** go to `<output-root>/<preset>/<run name>/` (full video uses the
+   output root directly) as `best_model.pth`, `last_checkpoint.pth`,
+   `training_history.csv`, `predictions_val.csv`, `predictions_test.csv` and
+   `config_and_metrics.json`. Val/test CCC, Spearman ρ and MAE are in
+   `config_and_metrics.json`.
+5. **Interrupted run?** Repeat the same command. The default `--run-mode auto`
+   resumes from the last checkpoint. `--run-mode evaluate` re-scores the best
+   checkpoint; `--run-mode restart` trains from scratch.
+
+Each run trains for up to 200 epochs (about 3 min per epoch for fixed count
+on an RTX 4000 Ada) with early stopping after 15 validation checks without
+improvement. Run one experiment at a time per GPU. A watchdog restarts the
+training process if it produces no progress for 10 minutes.
+
 ## Full-video launcher
 
 [scripts/run_full_video.py](scripts/run_full_video.py) runs all three
@@ -143,6 +179,20 @@ python scripts/run_fixed_count.py --lasana-root "LASANA_ROOT" --output-root "RES
 python scripts/run_fixed_count.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
 python scripts/run_fixed_count.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks PegTransfer CircleCutting --seeds 358
 ```
+
+On Windows, [scripts/run_fixed_count.ps1](scripts/run_fixed_count.ps1) runs
+Direct then Exemplar in sequence and logs each to `log_<preset>.txt` in the
+output root (default `D:\Ashar\Majep\LASANA\FixedCount_UnifiedTrainer`).
+With no arguments it runs the full Peg Transfer fixed-count experiment
+(both presets, seeds 139, 358 and 605):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run_fixed_count.ps1
+powershell -ExecutionPolicy Bypass -File scripts\run_fixed_count.ps1 -Tasks BalloonResection,PegTransfer,SutureAndKnot -Seeds 139
+```
+
+`-Presets`, `-Python`, `-LasanaRoot`, `-OutputRoot` and `-CacheRoot` override
+the other defaults.
 
 Use `--preset direct` to select the default explicitly. Existing commands
 can still use `--head` as an alias for `--preset`.
