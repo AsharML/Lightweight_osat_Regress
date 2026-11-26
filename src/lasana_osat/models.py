@@ -11,6 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lasana_osat.core import TrainableX3DXS
+
 
 X3D_VARIANT_SPECS = {
     "x3d_xs": {"native_num_frames": 4, "native_grid_fps": 2.5, "crop_size": 182},
@@ -735,88 +737,6 @@ class MultiReferenceCrossAttentionHead(nn.Module):
         }
 
 
-class TrainableX3DStage4(nn.Module):
-    """Selectable PyTorchVideo X3D backbone returning pre-classifier features."""
-
-    def __init__(
-        self,
-        variant: str,
-        pretrained: bool,
-        hub_repo: str,
-        force_reload: bool,
-    ):
-        super().__init__()
-        self.variant = _normalize_x3d_variant(variant)
-        self.model = torch.hub.load(
-            hub_repo,
-            self.variant,
-            pretrained=pretrained,
-            force_reload=force_reload,
-        )
-        blocks = getattr(self.model, "blocks", None)
-        if blocks is None or len(blocks) < 6:
-            raise RuntimeError(
-                f"Unexpected {self.variant} structure: expected at least six blocks."
-            )
-        head = blocks[-1]
-        projection = getattr(head, "proj", None)
-        feature_dim = getattr(projection, "in_features", None)
-        if feature_dim is None:
-            weight = getattr(projection, "weight", None)
-            if weight is not None and weight.ndim >= 2:
-                feature_dim = int(weight.shape[1])
-        if feature_dim is None:
-            raise RuntimeError(
-                f"Cannot determine the pre-classifier feature size for {self.variant}."
-            )
-        self.feature_dim = int(feature_dim)
-        head.proj = nn.Identity()
-
-    def configure_stage4_finetuning(self) -> dict:
-        for parameter in self.model.parameters():
-            parameter.requires_grad = False
-        for block in (self.model.blocks[-2], self.model.blocks[-1]):
-            for parameter in block.parameters():
-                parameter.requires_grad = True
-        return {
-            "variant": self.variant,
-            "feature_dim": self.feature_dim,
-            "trainable_stage": "stage4_and_head",
-            "trainable_parameters": sum(
-                parameter.numel()
-                for parameter in self.model.parameters()
-                if parameter.requires_grad
-            ),
-        }
-
-    def forward(self, clips: torch.Tensor) -> torch.Tensor:
-        features = self.model(clips)
-        if features.ndim != 2:
-            features = features.flatten(start_dim=1)
-        if features.shape[1] != self.feature_dim:
-            raise RuntimeError(
-                f"{self.variant} returned feature shape {tuple(features.shape)}; "
-                f"expected second dimension {self.feature_dim}."
-            )
-        return features
-
-
-class X3DStage4MultiRefRegressor(nn.Module):
-    def __init__(self, config: dict):
-        super().__init__()
-        self.backbone = TrainableX3DStage4(
-            variant=str(config["x3d_variant"]),
-            pretrained=bool(config.get("x3d_pretrained", True)),
-            hub_repo=str(config.get("x3d_hub_repo", "facebookresearch/pytorchvideo")),
-            force_reload=bool(config.get("x3d_force_reload", False)),
-        )
-        self.finetune_summary = self.backbone.configure_stage4_finetuning()
-        self.head = MultiReferenceCrossAttentionHead(
-            input_dim=self.backbone.feature_dim,
-            config=config,
-        )
-
-
 def _total_regression_loss(
     details: dict,
     target: torch.Tensor,
@@ -915,3 +835,23 @@ def _total_regression_loss(
         total = total + float(config.get("error_loss_weight", 0.25)) * error_total
 
     return total
+
+
+class X3DXSStage4MultiRefRegressor(nn.Module):
+    """X3D-XS backbone (classifier, head activation and head dropout removed)
+    with the shared cross-attention scoring head. Used by every experiment."""
+
+    def __init__(self, config: dict):
+        super().__init__()
+        self.backbone = TrainableX3DXS(
+            pretrained=bool(config.get("x3d_pretrained", True)),
+            hub_repo=str(
+                config.get("x3d_hub_repo", "facebookresearch/pytorchvideo")
+            ),
+            force_reload=bool(config.get("x3d_force_reload", False)),
+        )
+        self.finetune_summary = self.backbone.configure_stage4_finetuning()
+        self.head = MultiReferenceCrossAttentionHead(
+            input_dim=self.backbone.feature_dim,
+            config=config,
+        )

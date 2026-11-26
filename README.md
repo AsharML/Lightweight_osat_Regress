@@ -25,14 +25,29 @@ pip install -e .
 
 | Path | Contents |
 |---|---|
-| `src/lasana_osat/core.py` | Shared data loading, frame caching, sampling, augmentation, X3D-XS wrapper, metrics |
-| `src/lasana_osat/trainers/full_video.py` | Full-video trainer (configurable-stratified v4 watchdog) |
-| `src/lasana_osat/trainers/fixed_count.py` | Fixed-count trainer |
-| `src/lasana_osat/trainers/duration_residual.py` | Duration-plus-video residual trainer |
+| `src/lasana_osat/trainer.py` | The single training loop used by every experiment: references, optimization, validation, checkpoint selection, final evaluation, hang watchdog |
+| `src/lasana_osat/experiments/full_video.py` | Full-video sampling (Section 2.3.1) |
+| `src/lasana_osat/experiments/fixed_count.py` | Fixed-count sampling (Section 2.3.2) |
+| `src/lasana_osat/experiments/duration_residual.py` | Duration OLS + visual residual (Section 2.6.3) |
+| `src/lasana_osat/models.py` | X3D-XS backbone wrapper, projection, attention pooling, cross-attention, gate, loss |
+| `src/lasana_osat/engine.py` | Per-recording training/inference steps and the reference bank |
+| `src/lasana_osat/core.py` | LASANA discovery, frame caching, augmentation, loaders, metrics |
 | `scripts/` | Experiment launchers; `scripts/figures/` holds the figure scripts |
 | `notebooks/` | Exploratory notebooks |
 
-Each launcher prints the loaded module path and version.
+Every experiment uses the same X3D-XS backbone: stem and stages 1–3 frozen,
+stage 4 and the X3D head fine-tuned, with the classifier, head activation, and
+head dropout removed. Each experiment class supplies only what differs
+(frame cache, sampling, regression target, outputs).
+
+Checkpoint selection uses validation CCC smoothed as
+`tracked = s * tracked + (1 - s) * current`, where `s` is the
+`CCC_SMOOTHING` constant at the top of each launcher (`ccc_smoothing_factor`
+in the config): 0.5 for full-video and fixed-count, 0.0 (unsmoothed) for the
+residual runs. Training-split metrics are logged but never used for selection,
+and the training split is not re-evaluated after training.
+
+Each launcher prints the loaded trainer path and version.
 
 The paper used Python 3.12.9 and PyTorch 2.10.0 on an NVIDIA RTX 4090. The
 runner uses CUDA with bfloat16 mixed precision and imports torchvision,
@@ -109,8 +124,8 @@ shared overrides once and lists the settings specific to each preset.
 
 [scripts/run_fixed_count.py](scripts/run_fixed_count.py) runs the two
 fixed-count GRS models in Paper 2, Sections 2.3.2 and 2.6.2, using
-`lasana_osat.trainers.fixed_count`. This trainer sets `train=True` for
-`reference_train_dataset`, so training references are augmented.
+`lasana_osat.experiments.fixed_count` through the shared trainer. Training
+references are augmented at fixed clip starts.
 
 ### Run a formulation
 
@@ -184,17 +199,17 @@ task, while the real-time interval between sampled frames varies by recording.
   settings on recovery. Both saved runs allowed recovery to import settings
   from the checkpoint. A historical checkpoint still carries its earlier
   weights and selection history.
-- **Backbone implementation.** Paper 2 specifies a shared X3D-XS encoder.
-  Both wrappers remove the classifier projection. The full-video wrapper
-  also disables the original head activation and dropout. The supplied
-  fixed-count trainer leaves these as loaded from PyTorchVideo. There is no
-  launcher setting for either operation. Confirm the historical backbone
-  revision before attributing any difference between runs solely to sampling.
+- **Backbone implementation.** All experiments now share the full-video
+  X3D-XS wrapper (classifier, head activation, and head dropout removed).
+  Fixed-count and residual results produced before the unified trainer
+  (`2026-11-26-lasana-unified-trainer-v1`) used a wrapper that kept
+  PyTorchVideo's 0.5 head dropout during training and must be re-run to match
+  this code.
 
 ## Duration-plus-video residual assessment
 
 [scripts/run_duration_residual.py](scripts/run_duration_residual.py) uses
-`lasana_osat.trainers.duration_residual`. First generate the fixed-count cache above.
+`lasana_osat.experiments.duration_residual`. First generate the fixed-count cache above.
 The residual trainer reads the cached JPEGs, clip budget, and original
 recording duration from that cache and its `metadata.json` files. The
 default cache is `FrameGridCache_FixedCountResampled` under the LASANA root.
@@ -239,14 +254,8 @@ runs every two epochs, with a maximum of 200 epochs and patience of
 smoothing of 0.0. The launcher uses each task's cache budget and keeps its
 configuration during checkpoint recovery.
 
-The residual trainer (version
-`2026-11-26-duration-visual-residual-train-ols-augmented-refs-v2`) sets
-`train=True` on `reference_train_dataset`, so training references receive
-spatial augmentation at deterministic clip starts, while the evaluation
-reference dataset uses `train=False`. Earlier copies with version
-`2026-08-15-duration-visual-residual-train-ols-v1` disabled training-reference
-augmentation. The launcher sets the X3D-XS input explicitly (4-frame clips,
-2.5 Hz, 182-pixel crop, GPU augmentation with ±6-pixel translation) because
-the trainer's own defaults are X3D-M settings. The X3D wrapper difference
-described under fixed-count sampling also applies to the supplied residual
-trainer.
+Training references receive spatial augmentation at deterministic clip
+starts, and evaluation references are unaugmented. Earlier residual trainer
+copies (`2026-08-15-duration-visual-residual-train-ols-v1`) disabled
+training-reference augmentation. The trainer enforces the X3D-XS input
+(4-frame clips, 2.5 Hz, 182-pixel crop).

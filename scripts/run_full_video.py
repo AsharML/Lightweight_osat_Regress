@@ -17,7 +17,13 @@ TASKS = ("BalloonResection", "PegTransfer", "SutureAndKnot", "CircleCutting")
 SEEDS = (139, 358, 605)
 DEFAULT_PRESET = "mean_fusion"
 
+# Validation-CCC smoothing for checkpoint selection (Section 2.7.2):
+# tracked = s * tracked + (1 - s) * current. 0 selects on raw CCC.
+CCC_SMOOTHING = 0.5
+
 FULL_VIDEO_CONFIG = {
+    "experiment": "full_video",
+    "ccc_smoothing_factor": CCC_SMOOTHING,
     # Positive sampling ratios derive clip counts from video length.
     "train_sample_ratio": 1.0,
     "eval_sample_ratio": 1.0,
@@ -36,7 +42,6 @@ FULL_VIDEO_CONFIG = {
     "micro_batch_size_nograd": 40,
     "eval_every": 2,
     "patience": 15,
-    "require_train_improvement": False,
 
     # Data loading and checkpoint recovery.
     "eval_num_workers": 1,
@@ -63,7 +68,6 @@ FULL_VIDEO_CONFIG = {
     # "huber_delta": 0.5,
     # "max_epochs": 200,
     # "selection_metric": "ccc",
-    # "ccc_smoothing_factor": 0.5,
     # "selection_min_delta": 0.0,
 }
 
@@ -138,7 +142,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    from lasana_osat.trainers import full_video as runner
+    from lasana_osat import trainer
 
     preset = PRESETS[args.preset]
     lasana_root = args.lasana_root.expanduser()
@@ -151,14 +155,14 @@ def main() -> None:
         "frame_cache_root": str(frame_cache_root.expanduser()),
         "run_mode": args.run_mode or preset.get("run_mode", "auto"),
     }
-    print(f"Loaded runner from {runner.__file__}", flush=True)
-    print(f"Runner version {runner.CODE_VERSION}", flush=True)
+    print(f"Loaded trainer from {trainer.__file__}", flush=True)
+    print(f"Trainer version {trainer.CODE_VERSION}", flush=True)
 
     for task_name in args.tasks:
         for seed in args.seeds:
             print(f"{args.preset} | {task_name} | seed {seed}", flush=True)
             config = {**launch_config, "task_name": task_name, "seed": seed}
-            output_directory = runner.train_lasana_x3d_xs_abs_exemplar_fusion(config)
+            output_directory = trainer.train(config)
             print(f"Results in {output_directory}", flush=True)
 
 

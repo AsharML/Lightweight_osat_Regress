@@ -14,13 +14,16 @@ TASKS = ("BalloonResection", "PegTransfer", "SutureAndKnot", "CircleCutting")
 SEEDS = (139, 358, 605)
 DEFAULT_PRESET = "direct"
 
+# Validation-CCC smoothing for checkpoint selection (Section 2.7.2):
+# residual runs select on unsmoothed CCC of the reconstructed GRS.
+CCC_SMOOTHING = 0.0
+
 RESIDUAL_CONFIG = {
-    # Experiment and optimization overrides
-    "ccc_smoothing_factor": 0.0,  # Select on reconstructed validation GRS.
+    "experiment": "duration_residual",
+    "ccc_smoothing_factor": CCC_SMOOTHING,
 
     # X3D-XS input and augmentation (Table 2, Sections 2.3.2-2.3.3). The
-    # residual trainer's own defaults are X3D-M, 16-frame clips, and CPU
-    # augmentation, so these must be set explicitly.
+    # trainer enforces X3D-XS; these are listed so the run is self-describing.
     "x3d_variant": "x3d_xs",
     "sample_fps": 2.5,
     "frames_per_clip": 4,
@@ -54,7 +57,6 @@ RESIDUAL_CONFIG = {
     # "huber_delta": 0.5,
     # "max_epochs": 200,
     # "selection_metric": "ccc",
-    # "require_train_improvement": False,
     # "selection_min_delta": 0.0,
 }
 
@@ -123,7 +125,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    from lasana_osat.trainers import duration_residual as runner
+    from lasana_osat import trainer
 
     lasana_root = args.lasana_root.expanduser()
     frame_cache_root = args.frame_cache_root or lasana_root / "FrameGridCache_FixedCountResampled"
@@ -135,14 +137,14 @@ def main() -> None:
         "frame_cache_root": str(frame_cache_root.expanduser()),
         "run_mode": args.run_mode,
     }
-    print(f"Loaded runner from {runner.__file__}", flush=True)
-    print(f"Runner version {runner.CODE_VERSION}", flush=True)
+    print(f"Loaded trainer from {trainer.__file__}", flush=True)
+    print(f"Trainer version {trainer.CODE_VERSION}", flush=True)
 
     for task_name in args.tasks:
         for seed in args.seeds:
             print(f"Duration residual | {args.preset} | {task_name} | seed {seed}", flush=True)
             config = {**launch_config, "task_name": task_name, "seed": seed}
-            output_directory = runner.train_lasana_duration_visual_residual(config)
+            output_directory = trainer.train(config)
             print(f"Results in {output_directory}", flush=True)
 
 

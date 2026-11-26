@@ -14,7 +14,13 @@ TASKS = ("BalloonResection", "PegTransfer", "SutureAndKnot", "CircleCutting")
 SEEDS = (139, 358, 605)
 DEFAULT_PRESET = "direct"
 
+# Validation-CCC smoothing for checkpoint selection (Section 2.7.2):
+# tracked = s * tracked + (1 - s) * current. 0 selects on raw CCC.
+CCC_SMOOTHING = 0.5
+
 FIXED_COUNT_CONFIG = {
+    "experiment": "fixed_count",
+    "ccc_smoothing_factor": CCC_SMOOTHING,
     # Experiment and optimization overrides
     "preset_name": "EX_ATTN_AUG90",
     "objective_mode": "regression_only",
@@ -23,7 +29,6 @@ FIXED_COUNT_CONFIG = {
     "micro_batch_size_nograd": 40,
     "eval_every": 2,
     "patience": 15,
-    "require_train_improvement": False,  # Select on validation CCC alone.
 
     # Loader and recovery overrides
     "eval_num_workers": 1,
@@ -50,7 +55,6 @@ FIXED_COUNT_CONFIG = {
     # "huber_delta": 0.5,
     # "max_epochs": 200,
     # "selection_metric": "ccc",
-    # "ccc_smoothing_factor": 0.5,
     # "selection_min_delta": 0.0,
 }
 
@@ -119,7 +123,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    from lasana_osat.trainers import fixed_count as runner
+    from lasana_osat import trainer
 
     lasana_root = args.lasana_root.expanduser()
     frame_cache_root = args.frame_cache_root or lasana_root / "FrameGridCache_FixedCountResampled"
@@ -131,14 +135,14 @@ def main() -> None:
         "frame_cache_root": str(frame_cache_root.expanduser()),
         "run_mode": args.run_mode,
     }
-    print(f"Loaded runner from {runner.__file__}", flush=True)
-    print(f"Runner version {runner.CODE_VERSION}", flush=True)
+    print(f"Loaded trainer from {trainer.__file__}", flush=True)
+    print(f"Trainer version {trainer.CODE_VERSION}", flush=True)
 
     for task_name in args.tasks:
         for seed in args.seeds:
             print(f"Fixed-count {args.preset} | {task_name} | seed {seed}", flush=True)
             config = {**launch_config, "task_name": task_name, "seed": seed}
-            output_directory = runner.train_lasana_x3d_variable_duration_control(config)
+            output_directory = trainer.train(config)
             print(f"Results in {output_directory}", flush=True)
 
 

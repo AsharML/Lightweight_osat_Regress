@@ -8,8 +8,8 @@ import math
 import numpy as np
 import random
 import torch
+import torch.nn as nn
 from lasana_osat.core import _restore_rng_state
-from lasana_osat.models import X3DStage4MultiRefRegressor
 
 
 def _make_grad_scaler(
@@ -104,7 +104,7 @@ def _capture_rng_state() -> dict:
 
 def _restore_model_optimizer(
     checkpoint: dict,
-    model: X3DStage4MultiRefRegressor,
+    model: nn.Module,
     optimizer: Optional[torch.optim.Optimizer],
     load_optimizer: bool,
     restore_rng: bool,
