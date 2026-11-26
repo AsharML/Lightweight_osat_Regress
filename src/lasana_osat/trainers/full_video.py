@@ -91,6 +91,27 @@ from tqdm import tqdm
 
 # Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
 # from Step 2. Keep both files in the same directory.
+from lasana_osat.errors import (
+    LASANA_BASELINE_ERRORS,
+    _parse_binary_annotation,
+    compute_error_metrics,
+    load_lasana_error_labels,
+)
+from lasana_osat.models import (
+    TemporalAttentionPooling,
+    _sinusoidal_encoding,
+)
+from lasana_osat.references import (
+    choose_train_reference_bank,
+)
+from lasana_osat.runtime import (
+    _forward_watchdog_child_output,
+)
+from lasana_osat.training import (
+    _capture_rng_state,
+    _extract_branch_details,
+    _make_grad_scaler,
+)
 from lasana_osat.core import (
     TASK_DEFAULT_LR,
     X3D_XS_SPEC,
@@ -168,12 +189,6 @@ def _cache_lasana_frame_grids_with_heartbeat(
 
 
 # Representative error targets used by the LASANA paper (one per task).
-LASANA_BASELINE_ERRORS = {
-    "PegTransfer": ("object_dropped_within_fov",),
-    "CircleCutting": ("gauze_detached",),
-    "BalloonResection": ("balloon_opened", "balloon_damaged"),
-    "SutureAndKnot": ("needle_dropped",),
-}
 
 # The paper replaces global average pooling with global max pooling only for
 # the two brief, localized error events below.
@@ -185,240 +200,14 @@ LASANA_BASELINE_ERROR_POOLING = {
 }
 
 
-def _parse_binary_annotation(value) -> int:
-    if pd.isna(value):
-        raise ValueError("Missing LASANA error annotation.")
-    if isinstance(value, (bool, np.bool_)):
-        return int(value)
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        if float(value) in {0.0, 1.0}:
-            return int(value)
-    text_value = str(value).strip().lower()
-    if text_value in {"true", "t", "yes", "y", "1"}:
-        return 1
-    if text_value in {"false", "f", "no", "n", "0"}:
-        return 0
-    raise ValueError(f"Cannot parse binary LASANA annotation value {value!r}.")
-
-
-def load_lasana_error_labels(
-    lasana_root: str,
-    task: str,
-    annotation_dir: Optional[str] = None,
-) -> Tuple[Dict[str, float], str]:
-    """Load the paper's representative video-level error for one LASANA task."""
-    task = canonical_lasana_task(task)
-    columns = LASANA_BASELINE_ERRORS[task]
-    root = Path(lasana_root)
-    ann_dir = Path(annotation_dir) if annotation_dir else root / "Annotation"
-    annotation_path = ann_dir / f"{task}.csv"
-    if not annotation_path.exists():
-        raise FileNotFoundError(f"Annotation file not found: {annotation_path}")
-
-    table = pd.read_csv(annotation_path, sep=";")
-    lookup = {str(column).strip().lower(): str(column) for column in table.columns}
-    id_column = next(
-        (lookup[key] for key in ("id", "recording_id", "video_id", "video") if key in lookup),
-        None,
-    )
-    if id_column is None:
-        raise KeyError(f"No recording ID column in {annotation_path}: {list(table.columns)}")
-
-    resolved_columns: List[str] = []
-    for requested in columns:
-        actual = lookup.get(requested.lower())
-        if actual is None:
-            raise KeyError(
-                f"Required LASANA error column {requested!r} is absent from "
-                f"{annotation_path}. Available columns: {list(table.columns)}"
-            )
-        resolved_columns.append(actual)
-
-    labels: Dict[str, float] = {}
-    for row in table[[id_column, *resolved_columns]].itertuples(index=False, name=None):
-        recording_id = str(row[0]).strip()
-        component_labels = [_parse_binary_annotation(value) for value in row[1:]]
-        labels[recording_id] = float(any(component_labels))
-
-    error_name = "_OR_".join(columns)
-    return labels, error_name
-
-
-def compute_error_metrics(
-    targets: Sequence[float],
-    probabilities: Sequence[float],
-    threshold: float = 0.5,
-) -> Dict[str, float]:
-    target_array = np.asarray(targets, dtype=np.float64)
-    probability_array = np.asarray(probabilities, dtype=np.float64)
-    valid = np.isfinite(target_array) & np.isfinite(probability_array)
-    if not np.any(valid):
-        return {
-            "error_accuracy": float("nan"),
-            "error_balanced_accuracy": float("nan"),
-            "error_sensitivity": float("nan"),
-            "error_specificity": float("nan"),
-        }
-
-    truth = target_array[valid].astype(np.int64)
-    predicted = (probability_array[valid] >= float(threshold)).astype(np.int64)
-    tp = int(np.sum((truth == 1) & (predicted == 1)))
-    tn = int(np.sum((truth == 0) & (predicted == 0)))
-    fp = int(np.sum((truth == 0) & (predicted == 1)))
-    fn = int(np.sum((truth == 1) & (predicted == 0)))
-    sensitivity = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
-    specificity = tn / (tn + fp) if (tn + fp) > 0 else float("nan")
-    balanced = (
-        0.5 * (sensitivity + specificity)
-        if np.isfinite(sensitivity) and np.isfinite(specificity)
-        else float("nan")
-    )
-    return {
-        "error_accuracy": float(np.mean(predicted == truth)),
-        "error_balanced_accuracy": float(balanced),
-        "error_sensitivity": float(sensitivity),
-        "error_specificity": float(specificity),
-    }
-
 # -----------------------------------------------------------------------------
 # Reference selection
 # -----------------------------------------------------------------------------
 
 
-def choose_train_reference_bank(
-    records: Sequence[LasanaRecord],
-    num_references: int,
-    strategy: str = "top",
-    explicit_ids: Optional[Sequence[str]] = None,
-) -> List[LasanaRecord]:
-    """Choose a deterministic bank from TRAIN records only.
-
-    Supported strategies
-    --------------------
-    top:
-        Highest-scoring records, matching the usual expert-exemplar setup.
-    quantile:
-        Records nearest evenly spaced score quantiles, giving low/mid/high
-        anchors. This is useful as a later reference-selection ablation.
-    explicit:
-        Use ``explicit_ids`` exactly.
-    """
-    records = list(records)
-    if not records:
-        raise ValueError("Training records are empty; cannot build a reference bank.")
-
-    count = max(1, min(int(num_references), len(records)))
-    strategy = str(strategy).strip().lower()
-    by_id = {str(record.recording_id): record for record in records}
-
-    if explicit_ids:
-        chosen: List[LasanaRecord] = []
-        missing: List[str] = []
-        for recording_id in explicit_ids:
-            key = str(recording_id)
-            if key in by_id:
-                chosen.append(by_id[key])
-            else:
-                missing.append(key)
-        if missing:
-            raise KeyError(
-                "Saved/explicit reference IDs are not present in the LASANA "
-                f"training split: {missing}"
-            )
-        if not chosen:
-            raise ValueError("The explicit reference bank is empty.")
-        return chosen
-
-    ranked = sorted(records, key=lambda r: (float(r.score), str(r.recording_id)))
-
-    if strategy in {"top", "highest", "expert"}:
-        chosen = list(reversed(ranked))[:count]
-
-    elif strategy in {"quantile", "quantiles", "spread", "score_spread"}:
-        scores = np.asarray([float(r.score) for r in ranked], dtype=np.float64)
-        quantiles = np.linspace(0.20, 0.80, count)
-        targets = np.quantile(scores, quantiles)
-        chosen = []
-        used: set[str] = set()
-        for target in targets:
-            candidates = sorted(
-                ranked,
-                key=lambda r: (
-                    abs(float(r.score) - float(target)),
-                    str(r.recording_id),
-                ),
-            )
-            selected = next(
-                (r for r in candidates if str(r.recording_id) not in used),
-                None,
-            )
-            if selected is not None:
-                chosen.append(selected)
-                used.add(str(selected.recording_id))
-        if len(chosen) < count:
-            for record in ranked:
-                if str(record.recording_id) not in used:
-                    chosen.append(record)
-                    used.add(str(record.recording_id))
-                if len(chosen) == count:
-                    break
-    else:
-        raise ValueError(
-            "reference_selection must be 'top' or 'quantile' "
-            "(or provide explicit reference IDs)."
-        )
-
-    print("\n--- LASANA TRAIN-only reference bank ---")
-    for index, record in enumerate(chosen, 1):
-        print(
-            f"Reference {index}: task={record.task} | "
-            f"GRS={record.score:.4f} | id={record.recording_id}"
-        )
-    return chosen
-
-
 # -----------------------------------------------------------------------------
 # Attention head: no TCN
 # -----------------------------------------------------------------------------
-
-
-def _sinusoidal_encoding(
-    length: int,
-    dimension: int,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    position = torch.arange(length, device=device, dtype=torch.float32).unsqueeze(1)
-    div_term = torch.exp(
-        torch.arange(0, dimension, 2, device=device, dtype=torch.float32)
-        * (-math.log(10000.0) / max(1, dimension))
-    )
-    encoding = torch.zeros(length, dimension, device=device, dtype=torch.float32)
-    encoding[:, 0::2] = torch.sin(position * div_term)
-    if dimension > 1:
-        odd_width = encoding[:, 1::2].shape[1]
-        encoding[:, 1::2] = torch.cos(position * div_term[:odd_width])
-    return encoding.to(dtype=dtype)
-
-
-class TemporalAttentionPooling(nn.Module):
-    def __init__(self, embed_dim: int, hidden_dim: int = 64, dropout: float = 0.1):
-        super().__init__()
-        self.network = nn.Sequential(
-            nn.Linear(embed_dim, max(1, int(hidden_dim))),
-            nn.Tanh(),
-            nn.Dropout(float(dropout)),
-            nn.Linear(max(1, int(hidden_dim)), 1),
-        )
-
-    def forward(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Pool ``[B,T,D]`` tokens and return ``[B,D]`` plus weights."""
-        if tokens.ndim != 3:
-            raise ValueError(f"Expected B x T x D tokens, got {tuple(tokens.shape)}")
-        logits = self.network(tokens).squeeze(-1)
-        weights = torch.softmax(logits, dim=1)
-        pooled = torch.sum(tokens * weights.unsqueeze(-1), dim=1)
-        return pooled, weights
 
 
 class MultiReferenceCrossAttentionHead(nn.Module):
@@ -1397,24 +1186,6 @@ def _duration_seconds_from_frame_dirs(
     return values
 
 
-def _make_grad_scaler(
-    device: torch.device,
-    amp_enabled: bool,
-    amp_dtype: str,
-):
-    """Use gradient scaling only for CUDA FP16 autocast."""
-    dtype_name = str(amp_dtype).strip().lower()
-    enabled = bool(
-        amp_enabled
-        and device.type == "cuda"
-        and dtype_name not in {"bf16", "bfloat16"}
-    )
-    try:
-        return torch.amp.GradScaler("cuda", enabled=enabled)
-    except (AttributeError, TypeError):
-        return torch.cuda.amp.GradScaler(enabled=enabled)
-
-
 def _total_regression_loss(
     details: dict,
     target: torch.Tensor,
@@ -1513,67 +1284,6 @@ def _total_regression_loss(
         total = total + float(config.get("error_loss_weight", 0.25)) * error_total
 
     return total
-
-
-def _extract_branch_details(details: dict) -> Dict[str, float]:
-    values: Dict[str, float] = {}
-    absolute_prediction = details.get("absolute_prediction")
-    exemplar_prediction = details.get("exemplar_prediction")
-    fusion_weight_absolute = details.get("fusion_weight_absolute")
-    fusion_weight_exemplar = details.get("fusion_weight_exemplar")
-    if absolute_prediction is not None:
-        values["absolute_prediction_norm"] = float(
-            absolute_prediction.detach().cpu().reshape(-1)[0].item()
-        )
-    else:
-        values["absolute_prediction_norm"] = float("nan")
-    if exemplar_prediction is not None:
-        values["exemplar_prediction_norm"] = float(
-            exemplar_prediction.detach().cpu().reshape(-1)[0].item()
-        )
-    else:
-        values["exemplar_prediction_norm"] = float("nan")
-    if fusion_weight_absolute is not None:
-        values["fusion_weight_absolute"] = float(
-            fusion_weight_absolute.detach().cpu().reshape(-1)[0].item()
-        )
-    else:
-        values["fusion_weight_absolute"] = float("nan")
-    if fusion_weight_exemplar is not None:
-        values["fusion_weight_exemplar"] = float(
-            fusion_weight_exemplar.detach().cpu().reshape(-1)[0].item()
-        )
-    else:
-        values["fusion_weight_exemplar"] = float("nan")
-    for key in (
-        "error_logit",
-        "absolute_error_logit",
-        "exemplar_error_logit",
-    ):
-        value = details.get(key)
-        scalar = (
-            float(value.detach().cpu().reshape(-1)[0].item())
-            if value is not None
-            else float("nan")
-        )
-        values[key] = scalar
-        probability_key = key.replace("logit", "probability")
-        values[probability_key] = (
-            float(1.0 / (1.0 + math.exp(-scalar)))
-            if np.isfinite(scalar)
-            else float("nan")
-        )
-    for key in (
-        "error_fusion_weight_absolute",
-        "error_fusion_weight_exemplar",
-    ):
-        value = details.get(key)
-        values[key] = (
-            float(value.detach().cpu().reshape(-1)[0].item())
-            if value is not None
-            else float("nan")
-        )
-    return values
 
 
 def train_one_video(
@@ -1944,17 +1654,6 @@ def _run_loader(
 # -----------------------------------------------------------------------------
 # Robust checkpoints and evaluation
 # -----------------------------------------------------------------------------
-
-
-def _capture_rng_state() -> dict:
-    state = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state_all()
-    return state
 
 
 def _checkpoint_payload(
@@ -3302,21 +3001,6 @@ def _watchdog_child_main(
     finally:
         _watchdog_touch(force=True)
     return exit_code
-
-
-def _forward_watchdog_child_output(stream) -> None:
-    """Relay child output to notebook and IDE consoles through the parent."""
-    if stream is None:
-        return
-    try:
-        while True:
-            character = stream.read(1)
-            if character == "":
-                break
-            sys.stdout.write(character)
-            sys.stdout.flush()
-    finally:
-        stream.close()
 
 
 def train_lasana_x3d_xs_multiref_attention(config: dict) -> str:
