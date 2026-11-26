@@ -1,0 +1,243 @@
+# Paper 2 LASANA video regression experiments
+
+The launchers train and evaluate models for predicting the LASANA global
+rating score (GRS) from full-length left-camera recordings.
+
+## Full-video launcher
+
+[run_full_video_regression.py](run_full_video_regression.py) runs all three
+full-video formulations. Mean Fusion + Consistency is the default preset.
+
+| Preset | Formulation | Score prediction | Consistency weight |
+|---|---|---|---|
+| `mean_fusion` | Mean Fusion + Consistency | Arithmetic mean of the direct and exemplar-relative predictions | 0.10 |
+| `direct` | Direct Regression | Direct-head prediction from the target video | 0 |
+| `exemplar` | Exemplar-Relative Regression | Learned weighted average of predictions relative to three training references | 0 |
+
+## Setup
+
+Place the full-video launcher beside `exaqa_lasana_watchdog_v2.py` and
+`x3d_xs_stage4_direct_lasana.py`. The settings follow the
+configurable-stratified v4 watchdog. The launcher prints the loaded module
+path and version.
+
+The paper used Python 3.12.9 and PyTorch 2.10.0 on an NVIDIA RTX 4090. The
+runner uses CUDA with bfloat16 mixed precision and imports torchvision,
+OpenCV, NumPy, pandas, SciPy, and tqdm. PyTorch Hub loads the pretrained
+PyTorchVideo X3D-XS model.
+
+At the LASANA root, keep the complete official annotation and split files
+in `Annotation/`. For each task, the runner reads
+`Annotation/<task>.csv`, `Annotation/<task>_split.csv`, and
+the videos in `<task>/left/`. Task folder names are `BalloonResection`,
+`PegTransfer`, `SutureAndKnot`, and `CircleCutting`.
+
+## Run a full-video task and seed
+
+Replace `LASANA_ROOT` and `RESULTS_ROOT` with local paths. These commands
+run Balloon Resection at seed 139.
+
+```bash
+python run_full_video_regression.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/mean_fusion" --tasks BalloonResection --seeds 139
+python run_full_video_regression.py --preset direct --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/direct_regression" --tasks BalloonResection --seeds 139
+python run_full_video_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/exemplar_relative" --tasks BalloonResection --seeds 139
+```
+
+| Optional argument | Default or use |
+|---|---|
+| `--preset` | `mean_fusion`, `direct`, or `exemplar`. The default is `mean_fusion`. |
+| `--tasks` | All four tasks. The paper reports Circle Cutting separately from the primary task average. |
+| `--seeds` | 139, 358, and 605 |
+| `--frame-cache-root` | `FrameGridCache` under the LASANA root. All three presets can reuse this JPEG cache. |
+| `--run-mode` | `restart` for Direct Regression and `auto` for Exemplar-Relative Regression and Mean Fusion + Consistency. `auto` can recover a run, and `evaluate` re-evaluates a saved best checkpoint. |
+
+Use a fresh output directory for new training. To evaluate an existing checkpoint,
+pass the corresponding preset, its original `--output-root`, and
+`--run-mode evaluate`. The runner saves
+`best_model.pth`, `last_checkpoint.pth`, `training_history.csv`,
+`predictions_val.csv`, `predictions_test.csv`, and `config_and_metrics.json`
+in a subdirectory for each formulation, task, and seed.
+
+## Full-video settings
+
+All three presets use the official participant-separated splits and the same
+target training sets. They exclude the three highest-scoring official
+training recordings for each task from target training.
+
+| Setting | Shared configuration |
+|---|---|
+| Full-video sampling | Four consecutive frames per clip on a 2.5-Hz grid. Clip count scales with video length. Training targets use a random start per stratum. References, validation, and test use deterministic midpoint starts. |
+| Frame preparation | 224 × 224 JPEG cache and 182 × 182 model crop. Training augmentation uses horizontal reflection, affine transforms, brightness scaling, and random cropping. |
+| Backbone and heads | Pretrained X3D-XS. The stem and stages 1–3 are frozen, stage 4 and the X3D head are fine-tuned, and batch-normalization statistics are frozen. The shared projection maps 2,048 features to 128 dimensions. |
+| Score loss | Huber with `delta=0.5` on the predicted GRS standardized using the official training split. Evaluation uses predictions returned to the released GRS scale. |
+| Optimizer | Adam with backbone learning rate `1e-5`, head learning rate `1e-4`, zero weight decay, and gradient-norm clipping at 1.0. |
+| Batching | One recording per optimizer step. Clip micro-batches of up to 256 with gradients and 40 without. |
+| Checkpoint selection | Validation every 2 epochs for up to 200 epochs. Select by strictly improved smoothed validation concordance correlation coefficient (CCC), with smoothing 0.5 and patience of 15 validation checks. |
+
+The Direct Regression preset uses `prediction_mode="absolute_only"`
+and `consistency_loss_weight=0.0`. The score and its loss depend on the
+target branch. The shared watchdog still computes the reference bank and
+exemplar diagnostics in this mode.
+
+The Exemplar-Relative Regression preset uses
+`prediction_mode="exemplar_only"` and `use_absolute_branch=False`. The
+exemplar-relative head uses four-head cross-attention to predict a
+target-minus-reference difference for each of the three references. It adds
+the known reference GRS on the standardized scale and combines the three scores
+by learned gated aggregation. The runner re-encodes augmented training
+references without gradients at the start of each epoch and uses unaugmented
+reference features for validation and test.
+
+The Mean Fusion + Consistency preset averages the two heads and adds a
+training penalty on their squared difference. The launcher defines the
+shared overrides once and lists the settings specific to each preset.
+
+## Fixed-count sampling
+
+[run_fixed_count_regression.py](run_fixed_count_regression.py) runs the two
+fixed-count GRS models in Paper 2, Sections 2.3.2 and 2.6.2. Place the attached
+trainer beside the launcher under its import name
+`exaqa_lasana_variable_duration_control_fix.py`, together with
+`x3d_xs_stage4_direct_lasana.py`. Use the trainer revision that sets
+`train=True` for `reference_train_dataset`. The older copy has the same
+version string and disables training-reference augmentation.
+
+### Run a formulation
+
+The fixed-count launcher shares one configuration across two presets.
+These examples use the task and seed selections from the saved Balloon
+Resection configurations and the exemplar notebook runs.
+
+| Preset | Scoring formulation |
+|---|---|
+| `direct` (default) | Direct Regression from the target recording |
+| `exemplar` | Exemplar-Relative Regression using three training references |
+
+```bash
+python run_fixed_count_regression.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
+python run_fixed_count_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
+python run_fixed_count_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks PegTransfer CircleCutting --seeds 358
+```
+
+Use `--preset direct` to select the default explicitly. Existing commands
+can still use `--head` as an alias for `--preset`.
+Omit `--tasks` and `--seeds` to run all four tasks at seeds 139, 358, and 605
+for the selected preset. The launcher writes under `direct/` or `exemplar/`
+because the trainer's task-and-seed directory name omits the formulation.
+Both heads share the `FrameGridCache_FixedCountResampled` cache under the
+dataset root. Use `--frame-cache-root` to put it elsewhere. Start a new
+reproduction in a fresh results root. The default `--run-mode auto` resumes
+a matching run, preferring the last checkpoint. Use `evaluate` for its best
+checkpoint or `restart` for fresh training.
+
+### Sampling and scoring
+
+The trainer calculates K from the official training split, before setting
+aside the three reference recordings. It divides the median 2.5-Hz-equivalent
+frame count by four and rounds up. Table 1 gives the following budgets.
+
+| Task | Clips per recording (K) | Distinct source frames cached (4K) |
+|---|---:|---:|
+| Balloon Resection | 128 | 512 |
+| Peg Transfer | 86 | 344 |
+| Suture & Knot | 145 | 580 |
+| Circle Cutting | 116 | 464 |
+
+Each target and reference contributes 4K uniformly spaced native frames,
+including both endpoints. Each clip uses four consecutive cached frames.
+The trainer divides the 4K − 3 valid starts into K strata and draws one
+start per stratum. Training targets draw randomly each epoch. References,
+validation, and test use the earlier midpoint when a stratum has two central
+starts. Training references receive spatial augmentation at those fixed
+starts. Evaluation references use a centre crop.
+
+Both heads predict standardized GRS from video alone. Direct Regression
+uses the target branch. Exemplar-Relative Regression aggregates scores
+relative to the three highest-scoring training references. The saved Balloon
+Resection exemplar run (seed 139) uses four-head cross-attention at width 128,
+attentive pooling, and learned gated aggregation. Its training median of 509
+frames gives 128 four-frame clips sampled from a 512-frame cache. Both reserve the
+same references from target training. The trainer disables fusion, consistency
+regularization, and explicit duration input. Clip count is fixed within a
+task, while the real-time interval between sampled frames varies by recording.
+
+### Reproduction notes
+
+- **Checkpoint selection.** The stored Balloon Resection Direct run used raw
+  validation CCC and also required training CCC to improve. The launcher
+  follows Section 2.7 for both heads. The saved Balloon Resection exemplar
+  configuration already matches this rule. Validation runs
+  every two epochs. The first finite validation CCC initializes the running
+  value, and subsequent checks weight the previous value and current CCC
+  equally. A strict increase saves a checkpoint. Patience is 15 checks and
+  the maximum is 200 epochs. The launcher keeps its sampling and model
+  settings on recovery. Both saved runs allowed recovery to import settings
+  from the checkpoint. A historical checkpoint still carries its earlier
+  weights and selection history.
+- **Backbone implementation.** Paper 2 specifies a shared X3D-XS encoder.
+  Both wrappers remove the classifier projection. The full-video wrapper
+  also disables the original head activation and dropout. The supplied
+  fixed-count trainer leaves these as loaded from PyTorchVideo. There is no
+  launcher setting for either operation. Confirm the historical backbone
+  revision before attributing any difference between runs solely to sampling.
+
+## Duration-plus-video residual assessment
+
+Place [run_duration_residual.py](run_duration_residual.py) beside
+`exaqa_lasana_duration_visual_residual_fix.py` and
+`x3d_xs_stage4_direct_lasana.py`. First generate the fixed-count cache above.
+The residual trainer reads the cached JPEGs, clip budget, and original
+recording duration from that cache and its `metadata.json` files. The
+default cache is `FrameGridCache_FixedCountResampled` under the LASANA root.
+Use `--frame-cache-root` to select another cache. When several cache versions
+exist for a recording, point the launcher to the intended cache tree because
+the trainer uses the first matching metadata directory.
+
+The residual launcher shares one configuration across two presets. Direct
+Regression is the default, matching the saved residual run.
+
+| Preset | Visual residual prediction |
+|---|---|
+| `direct` (default) | Direct Regression from the target recording |
+| `exemplar` | Exemplar-Relative Regression using three training references |
+
+```bash
+python run_duration_residual.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
+python run_duration_residual.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
+```
+
+Use `--preset direct` to select the default explicitly. Existing commands
+can still use `--head` as an alias for `--preset`.
+Omitting `--tasks` and `--seeds` runs the chosen preset on all four tasks
+at seeds 139, 358, and 605. Results go under `direct/` or `exemplar/`
+within the supplied output root.
+
+For each task, the trainer fits linear OLS on duration in seconds and
+released GRS using all official training recordings. It standardizes the
+training residuals and uses them as visual targets. Direct Regression
+predicts the residual from the target recording. Exemplar-Relative
+Regression predicts differences from three references, adds their
+standardized residuals, and combines the predictions by learned gated
+aggregation. The references are ranked by released training GRS.
+At evaluation, the trainer converts the predicted residual back to GRS
+units and adds it to the duration-only prediction.
+
+The launcher follows Paper 2 and the saved Direct configuration by
+selecting on unsmoothed validation CCC of reconstructed GRS. Validation
+runs every two epochs, with a maximum of 200 epochs and patience of
+15 validation checks. The pasted historical launcher set smoothing to
+0.9. The saved Balloon Resection run used 128 four-frame clips and
+smoothing of 0.0. The launcher uses each task's cache budget and keeps its
+configuration during checkpoint recovery.
+
+The residual trainer (version
+`2026-11-26-duration-visual-residual-train-ols-augmented-refs-v2`) sets
+`train=True` on `reference_train_dataset`, so training references receive
+spatial augmentation at deterministic clip starts, while the evaluation
+reference dataset uses `train=False`. Earlier copies with version
+`2026-08-15-duration-visual-residual-train-ols-v1` disabled training-reference
+augmentation. The launcher sets the X3D-XS input explicitly (4-frame clips,
+2.5 Hz, 182-pixel crop, GPU augmentation with ±6-pixel translation) because
+the trainer's own defaults are X3D-M settings. The X3D wrapper difference
+described under fixed-count sampling also applies to the supplied residual
+trainer.
