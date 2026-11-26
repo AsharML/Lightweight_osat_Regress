@@ -53,9 +53,9 @@ import random
 import time
 import traceback
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -499,203 +499,6 @@ def _apply_consistent_clip_augmentation(
         augmented.append(np.ascontiguousarray(image))
     return np.stack(augmented, axis=0)
 
-def _apply_consistent_gpu_augmentation(
-    clips: torch.Tensor,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    """
-    Prepare raw GPU clips for X3D.
-
-    Input
-    -----
-    clips:
-        [N, C, T, H, W], preferably torch.uint8, on CUDA.
-
-    Output
-    ------
-    [N, C, T, crop_size, crop_size], normalized float tensor.
-
-    One randomly sampled transform is applied consistently to every
-    frame within a clip.
-    """
-    if clips.ndim != 5:
-        raise ValueError(
-            f"Expected [N,C,T,H,W], received {tuple(clips.shape)}."
-        )
-
-    crop_size = int(config.get("crop_size", 182))
-    augmentation_probability = float(
-        config.get("augmentation_probability", 0.90)
-    )
-
-    # uint8 [0,255] -> float [0,1]
-    if clips.dtype == torch.uint8:
-        clips = clips.float().div_(255.0)
-    else:
-        clips = clips.float()
-
-    prepared_clips = []
-
-    for clip_index in range(clips.shape[0]):
-        # [C,T,H,W] -> [T,C,H,W]
-        frames = clips[clip_index].permute(1, 0, 2, 3)
-
-        apply_augmentation = (
-            training
-            and torch.rand((), device=clips.device).item()
-            < augmentation_probability
-        )
-
-        if apply_augmentation:
-            if (
-                torch.rand((), device=clips.device).item()
-                < float(config.get("augmentation_flip_probability", 0.50))
-            ):
-                frames = TF.hflip(frames)
-
-            rotation = float(
-                config.get("augmentation_rotation_degrees", 5.0)
-            )
-            angle = (
-                torch.empty((), device=clips.device)
-                .uniform_(-rotation, rotation)
-                .item()
-            )
-
-            scale = (
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_scale_min", 0.95)),
-                    float(config.get("augmentation_scale_max", 1.05)),
-                )
-                .item()
-            )
-
-            translate_pixels = float(
-                config.get("augmentation_translate_pixels", 6.0)
-            )
-            translate_x = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-            translate_y = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-
-            # The same affine parameters are applied to all T frames.
-            frames = TF.affine(
-                frames,
-                angle=angle,
-                translate=[translate_x, translate_y],
-                scale=scale,
-                shear=[0.0, 0.0],
-                interpolation=InterpolationMode.BILINEAR,
-                fill=0.0,
-            )
-
-            brightness = (
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_brightness_min", 0.80)),
-                    float(config.get("augmentation_brightness_max", 1.20)),
-                )
-                .item()
-            )
-            contrast = (
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_contrast_min", 0.80)),
-                    float(config.get("augmentation_contrast_max", 1.20)),
-                )
-                .item()
-            )
-            saturation = (
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_saturation_min", 0.80)),
-                    float(config.get("augmentation_saturation_max", 1.20)),
-                )
-                .item()
-            )
-
-            frames = TF.adjust_brightness(frames, brightness)
-            frames = TF.adjust_contrast(frames, contrast)
-            frames = TF.adjust_saturation(frames, saturation)
-            frames = frames.clamp_(0.0, 1.0)
-
-            height, width = frames.shape[-2:]
-            max_top = max(0, height - crop_size)
-            max_left = max(0, width - crop_size)
-
-            top = (
-                int(
-                    torch.randint(
-                        0,
-                        max_top + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_top > 0
-                else 0
-            )
-            left = (
-                int(
-                    torch.randint(
-                        0,
-                        max_left + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_left > 0
-                else 0
-            )
-
-            frames = TF.crop(
-                frames,
-                top=top,
-                left=left,
-                height=crop_size,
-                width=crop_size,
-            )
-
-        else:
-            # Deterministic center crop for validation/test and
-            # non-augmented training clips.
-            frames = TF.center_crop(
-                frames,
-                output_size=[crop_size, crop_size],
-            )
-
-        # [T,C,H,W] -> [C,T,H,W]
-        prepared_clips.append(frames.permute(1, 0, 2, 3))
-
-    clips = torch.stack(prepared_clips, dim=0)
-
-    # X3D/PyTorchVideo normalization.
-    mean = torch.tensor(
-        [0.45, 0.45, 0.45],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-
-    std = torch.tensor(
-        [0.225, 0.225, 0.225],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-
-    return (clips - mean) / std
-
 
 def _center_crop_clip(frames: Sequence[np.ndarray], crop_size: int) -> np.ndarray:
     output: List[np.ndarray] = []
@@ -716,7 +519,6 @@ def _clips_uint8_to_tensor(clips: np.ndarray) -> torch.Tensor:
     mean = torch.tensor([0.45, 0.45, 0.45], dtype=tensor.dtype).view(1, 3, 1, 1, 1)
     std = torch.tensor([0.225, 0.225, 0.225], dtype=tensor.dtype).view(1, 3, 1, 1, 1)
     return (tensor - mean) / std
-
 
 
 def _read_cached_jpeg_rgb(path: Path, config: dict) -> np.ndarray:
@@ -1152,30 +954,6 @@ def _backbone_features_no_grad(
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: str,
-) -> torch.Tensor:
-    outputs: List[torch.Tensor] = []
-    with torch.no_grad():
-        for start in range(0, clips.shape[0], micro_batch):
-            x = clips[start : start + micro_batch].to(device, non_blocking=True)
-            # x = prepare_clips(
-            #                     clips[start:start + micro_batch],
-            #                     device=device,
-            #                     config=config,
-            #                     training=model.training,
-            #                 )
-            with _amp_context(device, amp_enabled, amp_dtype):
-                feat = model.backbone(x)
-            outputs.append(feat.float().detach())
-    return torch.cat(outputs, dim=0)
-
-
-def _backbone_features_no_grad(
-    model: X3DXSDirectRegressor,
-    clips: torch.Tensor,
-    micro_batch: int,
-    device: torch.device,
-    amp_enabled: bool,
-    amp_dtype: str,
     config: dict,
     training: bool = False,
 ) -> torch.Tensor:
@@ -1222,56 +1000,6 @@ def _backbone_features_no_grad(
 
     return torch.cat(outputs, dim=0)
 
-
-def train_one_video(
-    model: X3DXSDirectRegressor,
-    clips: torch.Tensor,
-    target: torch.Tensor,
-    optimizer: torch.optim.Optimizer,
-    loss_fn: nn.Module,
-    device: torch.device,
-    config: dict,
-) -> Tuple[float, float]:
-    grad_micro = max(1, int(config.get("micro_batch_size_grad", 8)))
-    nograd_micro = max(1, int(config.get("micro_batch_size_nograd", 32)))
-    amp_enabled = bool(config.get("amp", True))
-    amp_dtype = str(config.get("amp_dtype", "bfloat16"))
-    grad_clip = float(config.get("grad_clip", 1.0))
-
-    optimizer.zero_grad(set_to_none=True)
-    target = target.to(device, non_blocking=True)
-
-    # Exact feature-gradient strategy: compute the video-level head gradient on
-    # detached clip features, then propagate that gradient through X3D in small
-    # clip micro-batches. This avoids retaining all X3D activations at once.
-    features = _backbone_features_no_grad(
-        model, clips, nograd_micro, device, amp_enabled, amp_dtype
-    )
-    features.requires_grad_(True)
-    prediction = model.head(features)
-    loss = loss_fn(prediction, target)
-    loss.backward()
-    feature_gradient = features.grad.detach().clone()
-
-    # Head gradients already exist. Re-run X3D with gradient tracking and inject
-    # the exact gradient of the pooled video objective with respect to each clip.
-    for start in range(0, clips.shape[0], grad_micro):
-        # x = clips[start : start + grad_micro].to(device, non_blocking=True)
-        x = prepare_clips(
-                    clips[start:start + grad_micro],
-                    device=device,
-                    config=config,
-                    training=model.training,
-                )
-        grad = feature_gradient[start : start + grad_micro]
-        with _amp_context(device, amp_enabled, amp_dtype):
-            output = model.backbone(x)
-        torch.autograd.backward(output, grad_tensors=grad.to(output.dtype))
-
-    if grad_clip > 0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-    optimizer.step()
-    return float(loss.detach().cpu()), float(prediction.detach().cpu().item())
 
 def train_one_video(
     model: X3DXSDirectRegressor,
@@ -1342,21 +1070,6 @@ def train_one_video(
         float(prediction.detach().cpu().item()),
     )
 
-@torch.inference_mode()
-def predict_one_video(
-    model: X3DXSDirectRegressor,
-    clips: torch.Tensor,
-    device: torch.device,
-    config: dict,
-) -> float:
-    micro = max(1, int(config.get("micro_batch_size_nograd", 32)))
-    amp_enabled = bool(config.get("amp", True))
-    amp_dtype = str(config.get("amp_dtype", "bfloat16"))
-    features = _backbone_features_no_grad(
-        model, clips, micro, device, amp_enabled, amp_dtype
-    )
-    prediction = model.head(features)
-    return float(prediction.detach().cpu().item())
 
 @torch.no_grad()
 def predict_one_video(

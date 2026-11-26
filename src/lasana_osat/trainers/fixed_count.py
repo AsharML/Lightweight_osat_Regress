@@ -88,7 +88,6 @@ import tempfile
 import threading
 import time
 import traceback
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -100,44 +99,40 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
-from torchvision.transforms import InterpolationMode
-from torchvision.transforms import functional as TF
 
 # Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
 # from Step 2. Keep both files in the same directory.
 from lasana_osat.errors import (
-    LASANA_BASELINE_ERRORS,
-    _parse_binary_annotation,
     compute_error_metrics,
     load_lasana_error_labels,
 )
 from lasana_osat.models import (
-    MultiReferenceCrossAttentionHead,
-    TemporalAttentionPooling,
-    TrainableX3DStage4,
     X3DStage4MultiRefRegressor,
     X3D_VARIANT_SPECS,
     _normalize_x3d_variant,
-    _sinusoidal_encoding,
-    _total_regression_loss,
 )
 from lasana_osat.references import (
     choose_train_reference_bank,
 )
 from lasana_osat.runtime import (
+    _set_watchdog_heartbeat,
+    _watchdog_touch,
     _forward_watchdog_child_output,
 )
 from lasana_osat.training import (
     _capture_rng_state,
-    _extract_branch_details,
     _make_grad_scaler,
     _restore_model_optimizer,
+)
+from lasana_osat.engine import (
+    _backbone_features_no_grad,
+    predict_one_video,
+    train_one_video,
 )
 from lasana_osat.core import (
     TASK_DEFAULT_LR,
     LasanaRecord,
     LasanaX3DVideoDataset,
-    _amp_context,
     _apply_consistent_clip_augmentation,
     _atomic_torch_save,
     _center_crop_clip,
@@ -149,7 +144,6 @@ from lasana_osat.core import (
     _load_training_checkpoint,
     _make_loader,
     _read_cached_jpeg_rgb,
-    _restore_rng_state,
     _shutdown_loader,
     _worker_fallback_sequence,
     _write_crash_report,
@@ -210,27 +204,6 @@ def _configure_x3d_sampling(config: dict) -> None:
         config.setdefault("micro_batch_size_nograd", 8)
 
 
-_WATCHDOG_HEARTBEAT_PATH: Optional[Path] = None
-_WATCHDOG_LAST_TOUCH = 0.0
-
-
-def _watchdog_touch(force: bool = False) -> None:
-    """Refresh the supervisor heartbeat after genuine forward progress."""
-    global _WATCHDOG_LAST_TOUCH
-    path = _WATCHDOG_HEARTBEAT_PATH
-    if path is None:
-        return
-    now = time.monotonic()
-    if not force and now - _WATCHDOG_LAST_TOUCH < 5.0:
-        return
-    try:
-        path.touch(exist_ok=True)
-        _WATCHDOG_LAST_TOUCH = now
-    except OSError:
-        # A heartbeat-file failure must never alter model training.
-        pass
-
-
 def _cache_lasana_frame_grids_with_heartbeat(
     records: Sequence[LasanaRecord],
     config: dict,
@@ -245,33 +218,6 @@ def _cache_lasana_frame_grids_with_heartbeat(
         )
         _watchdog_touch(force=True)
     return output
-
-
-def _probe_source_video(record: LasanaRecord) -> dict:
-    """Return native video timing without decoding or caching the full video."""
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-    try:
-        source_fps = float(capture.get(cv2.CAP_PROP_FPS))
-        source_total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-    finally:
-        capture.release()
-
-    if not np.isfinite(source_fps) or source_fps <= 0.0:
-        raise RuntimeError(
-            f"Invalid source frame rate for {record.recording_id}: {source_fps}"
-        )
-    if source_total_frames <= 0:
-        raise RuntimeError(
-            f"Invalid source frame count for {record.recording_id}: "
-            f"{source_total_frames}"
-        )
-    return {
-        "source_fps": float(source_fps),
-        "source_total_frames": int(source_total_frames),
-        "duration_seconds": float(source_total_frames / source_fps),
-    }
 
 
 def _reference_grid_frame_count(source_metadata: dict, grid_fps: float) -> int:
@@ -345,401 +291,6 @@ def _fixed_count_frame_pool_dir(
     )
 
 
-def _cache_one_fixed_count_frame_pool(
-    record: LasanaRecord,
-    config: dict,
-) -> Path:
-    """Uniformly cache exactly 4K unique native-source frames for one video."""
-    output_dir = _fixed_count_frame_pool_dir(record, config)
-    metadata_path = output_dir / "metadata.json"
-    target_count = int(config["duration_controlled_resampled_frames_per_video"])
-    output_size = int(config.get("frame_cache_size", 224))
-    source_metadata_by_id = config.get(
-        "duration_controlled_source_video_metadata", {}
-    )
-    if record.recording_id not in source_metadata_by_id:
-        raise KeyError(
-            f"Source-video metadata is missing for {record.recording_id}."
-        )
-    source_metadata = source_metadata_by_id[record.recording_id]
-    source_total_frames = int(source_metadata["source_total_frames"])
-    source_fps = float(source_metadata["source_fps"])
-    if source_total_frames < target_count:
-        raise RuntimeError(
-            f"{record.recording_id} contains {source_total_frames} native frames, "
-            f"fewer than the {target_count} distinct frames required for K="
-            f"{int(config['duration_controlled_fixed_k'])}."
-        )
-
-    reuse = bool(config.get("reuse_frame_grid", True))
-    if reuse and metadata_path.exists():
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            cached_files = list(output_dir.glob("*.jpg"))
-            valid = (
-                metadata.get("video_path") == record.video_path
-                and int(metadata.get("source_total_frames", -1))
-                == source_total_frames
-                and abs(float(metadata.get("source_fps", -1.0)) - source_fps)
-                < 1e-6
-                and int(metadata.get("resampled_frames", -1)) == target_count
-                and int(metadata.get("output_size", -1)) == output_size
-                and len(cached_files) == target_count
-            )
-            if valid:
-                return output_dir
-        except Exception:
-            pass
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for old_frame in output_dir.glob("*.jpg"):
-        old_frame.unlink()
-
-    source_indices = np.rint(
-        np.linspace(
-            0.0,
-            float(source_total_frames - 1),
-            num=target_count,
-        )
-    ).astype(np.int64)
-    if np.unique(source_indices).size != target_count:
-        raise RuntimeError(
-            f"Uniform resampling produced repeated source indices for "
-            f"{record.recording_id}."
-        )
-
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-    jpeg_quality = int(config.get("frame_jpeg_quality", 90))
-    selected_position = 0
-    source_frame_index = 0
-    try:
-        while selected_position < target_count:
-            ok, bgr = capture.read()
-            if not ok:
-                break
-            wanted_index = int(source_indices[selected_position])
-            if source_frame_index == wanted_index:
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                image = _resize_short_side_center_crop(rgb, output_size)
-                output_path = output_dir / f"{selected_position:06d}.jpg"
-                bgr_output = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                written = cv2.imwrite(
-                    str(output_path),
-                    bgr_output,
-                    [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality],
-                )
-                if not written:
-                    raise RuntimeError(
-                        f"Could not write cached frame: {output_path}"
-                    )
-                selected_position += 1
-            source_frame_index += 1
-    finally:
-        capture.release()
-
-    if selected_position != target_count:
-        raise RuntimeError(
-            f"Only {selected_position}/{target_count} resampled frames could be "
-            f"cached for {record.recording_id}."
-        )
-
-    metadata = {
-        "recording_id": record.recording_id,
-        "video_path": record.video_path,
-        "source_fps": source_fps,
-        "source_total_frames": source_total_frames,
-        "duration_seconds": float(source_metadata["duration_seconds"]),
-        "k_source_fps": float(config["duration_controlled_k_source_fps"]),
-        "fixed_k": int(config["duration_controlled_fixed_k"]),
-        "frames_per_clip": int(config["frames_per_clip"]),
-        "resampled_frames": target_count,
-        "output_size": output_size,
-        "source_indices": source_indices.tolist(),
-    }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    return output_dir
-
-
-def _apply_consistent_gpu_augmentation(
-    clips: torch.Tensor,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    """Crop, augment, and normalize raw clips on the GPU for X3D."""
-    if clips.ndim != 5:
-        raise ValueError(
-            f"Expected [N,C,T,H,W], received {tuple(clips.shape)}."
-        )
-
-    crop_size = int(config.get("crop_size", 182))
-    augmentation_probability = float(
-        config.get("augmentation_probability", 0.90)
-    )
-    if clips.dtype == torch.uint8:
-        clips = clips.float().div_(255.0)
-    else:
-        clips = clips.float()
-
-    prepared_clips: List[torch.Tensor] = []
-    for clip_index in range(clips.shape[0]):
-        # [C,T,H,W] -> [T,C,H,W]. A single sampled transform is shared by all
-        # frames, preventing frame-to-frame augmentation flicker.
-        frames = clips[clip_index].permute(1, 0, 2, 3)
-        apply_augmentation = bool(
-            training
-            and torch.rand((), device=clips.device).item()
-            < augmentation_probability
-        )
-
-        if apply_augmentation:
-            if (
-                torch.rand((), device=clips.device).item()
-                < float(config.get("augmentation_flip_probability", 0.50))
-            ):
-                frames = TF.hflip(frames)
-
-            rotation = float(
-                config.get("augmentation_rotation_degrees", 5.0)
-            )
-            angle = float(
-                torch.empty((), device=clips.device)
-                .uniform_(-rotation, rotation)
-                .item()
-            )
-            scale = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_scale_min", 0.95)),
-                    float(config.get("augmentation_scale_max", 1.05)),
-                )
-                .item()
-            )
-            translate_pixels = float(
-                config.get("augmentation_translate_pixels", 6.0)
-            )
-            translate_x = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-            translate_y = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-            frames = TF.affine(
-                frames,
-                angle=angle,
-                translate=[translate_x, translate_y],
-                scale=scale,
-                shear=[0.0, 0.0],
-                interpolation=InterpolationMode.BILINEAR,
-                fill=0.0,
-            )
-
-            brightness = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_brightness_min", 0.80)),
-                    float(config.get("augmentation_brightness_max", 1.20)),
-                )
-                .item()
-            )
-            contrast = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_contrast_min", 0.80)),
-                    float(config.get("augmentation_contrast_max", 1.20)),
-                )
-                .item()
-            )
-            saturation = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_saturation_min", 0.80)),
-                    float(config.get("augmentation_saturation_max", 1.20)),
-                )
-                .item()
-            )
-            frames = TF.adjust_brightness(frames, brightness)
-            frames = TF.adjust_contrast(frames, contrast)
-            frames = TF.adjust_saturation(frames, saturation)
-            frames = frames.clamp_(0.0, 1.0)
-
-            height, width = frames.shape[-2:]
-            max_top = max(0, height - crop_size)
-            max_left = max(0, width - crop_size)
-            top = (
-                int(
-                    torch.randint(
-                        0,
-                        max_top + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_top > 0
-                else 0
-            )
-            left = (
-                int(
-                    torch.randint(
-                        0,
-                        max_left + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_left > 0
-                else 0
-            )
-            frames = TF.crop(
-                frames,
-                top=top,
-                left=left,
-                height=crop_size,
-                width=crop_size,
-            )
-        else:
-            frames = TF.center_crop(
-                frames,
-                output_size=[crop_size, crop_size],
-            )
-
-        prepared_clips.append(frames.permute(1, 0, 2, 3))
-
-    clips = torch.stack(prepared_clips, dim=0)
-    mean = torch.tensor(
-        [0.45, 0.45, 0.45],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-    std = torch.tensor(
-        [0.225, 0.225, 0.225],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-    return (clips - mean) / std
-
-def _apply_consistent_gpu_augmentation(
-    clips: torch.Tensor,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    if clips.ndim != 5:
-        raise ValueError(f"Expected [N,C,T,H,W], received {tuple(clips.shape)}.")
-
-    crop_size = int(config.get("crop_size", 182))
-    batch_size = clips.shape[0]
-
-    if clips.dtype == torch.uint8:
-        clips = clips.float().div_(255.0)
-    else:
-        clips = clips.float()
-
-    prepared_clips: List[torch.Tensor] = []
-
-    # 1. Pre-compute all random parameters on the CPU
-    if training:
-        aug_prob = float(config.get("augmentation_probability", 0.90))
-        apply_aug = (torch.rand(batch_size) < aug_prob).tolist()
-        
-        flip_prob = float(config.get("augmentation_flip_probability", 0.50))
-        do_flip = (torch.rand(batch_size) < flip_prob).tolist()
-
-        rot = float(config.get("augmentation_rotation_degrees", 5.0))
-        angles = torch.empty(batch_size).uniform_(-rot, rot).tolist()
-
-        scale_min = float(config.get("augmentation_scale_min", 0.95))
-        scale_max = float(config.get("augmentation_scale_max", 1.05))
-        scales = torch.empty(batch_size).uniform_(scale_min, scale_max).tolist()
-
-        trans_px = float(config.get("augmentation_translate_pixels", 6.0))
-        trans_x = torch.empty(batch_size).uniform_(-trans_px, trans_px).round().int().tolist()
-        trans_y = torch.empty(batch_size).uniform_(-trans_px, trans_px).round().int().tolist()
-
-        bright_min = float(config.get("augmentation_brightness_min", 0.80))
-        bright_max = float(config.get("augmentation_brightness_max", 1.20))
-        brightness = torch.empty(batch_size).uniform_(bright_min, bright_max).tolist()
-
-        # Generate contrast and saturation similarly...
-        
-        # Determine crop coordinates (assuming uniform clip dimensions)
-        height, width = clips.shape[-2:]
-        max_top = max(0, height - crop_size)
-        max_left = max(0, width - crop_size)
-        
-        tops = torch.randint(0, max_top + 1, (batch_size,)).tolist() if max_top > 0 else [0] * batch_size
-        lefts = torch.randint(0, max_left + 1, (batch_size,)).tolist() if max_left > 0 else [0] * batch_size
-    else:
-        apply_aug = [False] * batch_size
-
-    # 2. Execute the GPU loop without any blocking syncs
-    for i in range(batch_size):
-        frames = clips[i].permute(1, 0, 2, 3)
-        
-        if apply_aug[i]:
-            if do_flip[i]:
-                frames = TF.hflip(frames)
-
-            frames = TF.affine(
-                frames,
-                angle=angles[i],
-                translate=[trans_x[i], trans_y[i]],
-                scale=scales[i],
-                shear=[0.0, 0.0],
-                interpolation=InterpolationMode.BILINEAR,
-                fill=0.0,
-            )
-
-            frames = TF.adjust_brightness(frames, brightness[i])
-            # ... apply contrast and saturation ...
-            frames = frames.clamp_(0.0, 1.0)
-
-            frames = TF.crop(frames, top=tops[i], left=lefts[i], height=crop_size, width=crop_size)
-        else:
-            frames = TF.center_crop(frames, output_size=[crop_size, crop_size])
-
-        prepared_clips.append(frames.permute(1, 0, 2, 3))
-
-    clips = torch.stack(prepared_clips, dim=0)
-    
-    # Normalization logic remains identical
-    mean = torch.tensor([0.45, 0.45, 0.45], dtype=clips.dtype, device=clips.device).view(1, 3, 1, 1, 1)
-    std = torch.tensor([0.225, 0.225, 0.225], dtype=clips.dtype, device=clips.device).view(1, 3, 1, 1, 1)
-    
-    return (clips - mean) / std
-
-
-def prepare_clips(
-    clips: torch.Tensor,
-    device: torch.device,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    """Transfer clips and route preprocessing to the selected backend."""
-    backend = str(
-        config.get("augmentation_backend", "gpu")
-    ).strip().lower()
-    clips = clips.to(device, non_blocking=True)
-    if backend == "cpu":
-        # CPU dataset output is already augmented, cropped, and normalized.
-        return clips
-    if backend == "gpu":
-        return _apply_consistent_gpu_augmentation(
-            clips,
-            config=config,
-            training=training,
-        )
-    raise ValueError("augmentation_backend must be 'cpu' or 'gpu'.")
-
-
 # Representative error targets used by the LASANA paper (one per task).
 
 # The paper replaces global average pooling with global max pooling only for
@@ -766,46 +317,6 @@ LASANA_BASELINE_ERROR_POOLING = {
 # Feature extraction, reference refresh, training, and prediction
 # -----------------------------------------------------------------------------
 
-def _backbone_features_no_grad(
-    model: X3DStage4MultiRefRegressor,
-    clips: torch.Tensor,
-    micro_batch: int,
-    device: torch.device,
-    amp_enabled: bool,
-    amp_dtype: str,
-    config: dict,
-    training: bool = False,
-) -> torch.Tensor:
-    outputs: List[torch.Tensor] = []
-
-    with torch.no_grad():
-        for start in range(0, clips.shape[0], micro_batch):
-            _watchdog_touch()
-            x = prepare_clips(
-                clips[start:start + micro_batch],
-                device=device,
-                config=config,
-                training=training,
-            )
-
-            if not x.is_floating_point():
-                raise RuntimeError(
-                    "prepare_clips returned a non-floating tensor: "
-                    f"dtype={x.dtype}"
-                )
-
-            with _amp_context(device, amp_enabled, amp_dtype):
-                features = model.backbone(x)
-
-            outputs.append(features.float().detach())
-            _watchdog_touch()
-
-    if not outputs:
-        raise RuntimeError("No backbone features were produced.")
-
-    result = torch.cat(outputs, dim=0)
-    _watchdog_touch(force=True)
-    return result
 
 @torch.no_grad()
 def build_reference_feature_bank(
@@ -1302,167 +813,6 @@ def _duration_seconds_from_frame_dirs(
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         values.append(float(metadata["duration_seconds"]))
     return values
-
-
-def train_one_video(
-    model: X3DStage4MultiRefRegressor,
-    clips: torch.Tensor,
-    target: torch.Tensor,
-    reference_bank: dict,
-    optimizer: torch.optim.Optimizer,
-    loss_fn: nn.Module,
-    device: torch.device,
-    config: dict,
-    duration_norm: Optional[torch.Tensor] = None,
-    error_target: Optional[torch.Tensor] = None,
-    scaler=None,
-) -> Tuple[
-    float,
-    float,
-    List[float],
-    List[float],
-    Dict[str, float],
-]:
-    """Single-pass target training with AMP over backbone and active head."""
-    micro_batch = max(1, int(config.get("micro_batch_size_grad", 16)))
-    amp_enabled = bool(config.get("amp", True))
-    amp_dtype = str(config.get("amp_dtype", "bfloat16"))
-    grad_clip = float(config.get("grad_clip", 1.0))
-
-    _watchdog_touch(force=True)
-    optimizer.zero_grad(set_to_none=True)
-    target = target.to(device, non_blocking=True)
-    if error_target is not None:
-        error_target = error_target.to(device, non_blocking=True)
-    if duration_norm is not None:
-        duration_norm = duration_norm.to(device, non_blocking=True)
-
-    target_feature_parts: List[torch.Tensor] = []
-    for start in range(0, clips.shape[0], micro_batch):
-        _watchdog_touch()
-        x = prepare_clips(
-            clips[start : start + micro_batch],
-            device=device,
-            config=config,
-            training=True,
-        )
-        with _amp_context(device, amp_enabled, amp_dtype):
-            features_part = model.backbone(x)
-        # Retain each microbatch graph until the video-level loss is formed.
-        target_feature_parts.append(features_part.float())
-        _watchdog_touch()
-
-    if not target_feature_parts:
-        raise RuntimeError("No target clip features were generated.")
-    target_features = torch.cat(target_feature_parts, dim=0)
-
-    # The active projection, attention, pooling, fusion, and score heads all run
-    # under the same autocast policy as the X3D backbone.
-    with _amp_context(device, amp_enabled, amp_dtype):
-        details = model.head(
-            target_features,
-            reference_bank["features"],
-            reference_bank["scores_norm"],
-            target_duration_norm=duration_norm,
-            reference_durations_norm=reference_bank.get("durations_norm"),
-            reference_error_targets=reference_bank.get("error_targets"),
-            return_details=True,
-        )
-        prediction = details["prediction"]
-        loss = _total_regression_loss(
-            details,
-            target,
-            error_target,
-            loss_fn,
-            config,
-        )
-
-    if not torch.isfinite(loss):
-        raise FloatingPointError(
-            "Non-finite training loss: "
-            f"{float(loss.detach().cpu())}"
-        )
-
-    scaler_enabled = bool(
-        scaler is not None
-        and hasattr(scaler, "is_enabled")
-        and scaler.is_enabled()
-    )
-
-    if scaler_enabled:
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-    else:
-        loss.backward()
-
-    if grad_clip > 0:
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(),
-            grad_clip,
-        )
-
-    if scaler_enabled:
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
-
-    _watchdog_touch(force=True)
-
-    return (
-        float(loss.detach().cpu()),
-        float(prediction.detach().cpu().item()),
-        details["per_reference_predictions"].detach().cpu().tolist(),
-        details["reference_weights"].detach().cpu().tolist(),
-        _extract_branch_details(details),
-    )
-
-
-@torch.inference_mode()
-def predict_one_video(
-    model: X3DStage4MultiRefRegressor,
-    clips: torch.Tensor,
-    reference_bank: dict,
-    device: torch.device,
-    config: dict,
-    duration_norm: Optional[torch.Tensor] = None,
-) -> Tuple[float, List[float], List[float], Dict[str, float]]:
-    micro = max(1, int(config.get("micro_batch_size_nograd", 32)))
-    amp_enabled = bool(config.get("amp", True))
-    amp_dtype = str(config.get("amp_dtype", "bfloat16"))
-    if duration_norm is not None:
-        duration_norm = duration_norm.to(device, non_blocking=True)
-
-    target_features = _backbone_features_no_grad(
-        model=model,
-        clips=clips,
-        micro_batch=micro,
-        device=device,
-        amp_enabled=amp_enabled,
-        amp_dtype=amp_dtype,
-        config=config,
-        training=False,
-    )
-
-    with _amp_context(device, amp_enabled, amp_dtype):
-        details = model.head(
-            target_features,
-            reference_bank["features"],
-            reference_bank["scores_norm"],
-            target_duration_norm=duration_norm,
-            reference_durations_norm=reference_bank.get("durations_norm"),
-            reference_error_targets=reference_bank.get("error_targets"),
-            return_details=True,
-        )
-
-    _watchdog_touch(force=True)
-
-    return (
-        float(details["prediction"].detach().cpu().item()),
-        details["per_reference_predictions"].detach().cpu().tolist(),
-        details["reference_weights"].detach().cpu().tolist(),
-        _extract_branch_details(details),
-    )
 
 
 def _run_loader(
@@ -3102,9 +2452,7 @@ def _watchdog_child_main(
     heartbeat_path: str,
 ) -> int:
     """Run one training attempt in a fresh child process."""
-    global _WATCHDOG_HEARTBEAT_PATH, _WATCHDOG_LAST_TOUCH
-    _WATCHDOG_HEARTBEAT_PATH = Path(heartbeat_path)
-    _WATCHDOG_LAST_TOUCH = 0.0
+    _set_watchdog_heartbeat(heartbeat_path)
     _watchdog_touch(force=True)
 
     if hasattr(signal, "SIGUSR1"):
