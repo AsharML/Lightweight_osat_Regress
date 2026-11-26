@@ -1,91 +1,79 @@
-"""Run the full-video regression experiments from Paper 2 on LASANA.
-
-Place this file beside exaqa_lasana_watchdog_v2.py and
-x3d_xs_stage4_direct_lasana.py. See README.md for setup and examples.
-"""
+"""Run Paper 2 duration-plus-video residual regression. See README.md for setup and examples."""
 
 import argparse
+import sys
 from pathlib import Path
+
+# Allow running from a checkout without ``pip install -e .``.
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
 
 TASKS = ("BalloonResection", "PegTransfer", "SutureAndKnot", "CircleCutting")
 SEEDS = (139, 358, 605)
-DEFAULT_PRESET = "mean_fusion"
+DEFAULT_PRESET = "direct"
 
-FULL_VIDEO_CONFIG = {
-    # Positive sampling ratios derive clip counts from video length.
-    "train_sample_ratio": 1.0,
-    "eval_sample_ratio": 1.0,
+RESIDUAL_CONFIG = {
+    # Experiment and optimization overrides
+    "ccc_smoothing_factor": 0.0,  # Select on reconstructed validation GRS.
+
+    # X3D-XS input and augmentation (Table 2, Sections 2.3.2-2.3.3). The
+    # residual trainer's own defaults are X3D-M, 16-frame clips, and CPU
+    # augmentation, so these must be set explicitly.
+    "x3d_variant": "x3d_xs",
+    "sample_fps": 2.5,
+    "frames_per_clip": 4,
+    "crop_size": 182,
     "augmentation_backend": "gpu",
-    "objective_mode": "regression_only",
-    "fusion_mode": "mean",  # Included in the watchdog's result names for all presets.
-    # Clip starts (Section 2.3.1): random for training targets, fixed
-    # midpoints for references, validation, and test.
-    "train_sampling_policy": "random_stratified",
-    "reference_train_sampling_policy": "deterministic_stratified",
-    "eval_sampling_policy": "deterministic_stratified",
-
-    # Optimization and validation.
+    "augmentation_translate_pixels": 6.0,
     "backbone_learning_rate": 1e-5,
     "micro_batch_size_grad": 256,
     "micro_batch_size_nograd": 40,
     "eval_every": 2,
     "patience": 15,
-    "require_train_improvement": False,
 
-    # Data loading and checkpoint recovery.
+    # Loader and recovery overrides
     "eval_num_workers": 1,
     "eval_worker_fallback_sequence": [1, 0],
     "pin_memory": False,
-    "resume_from_last_checkpoint": False,
     "start_from_best_model": True,
     "reuse_data_config_from_checkpoint": False,
 
-    # Selected defaults inherited from the watchdog and X3D-XS utility.
+    # Selected trainer defaults. K=0 reads the budget from the fixed-count cache.
+    # "duration_controlled_fixed_k": 0,
+    # "duration_baseline_type": "linear_ols",
+    # "clip_candidate_stride_frames": 1,
     # "camera": "left",
-    # "frame_grid_fps": 2.5,
-    # "enable_error_prediction": False,  # In regression_only mode.
-    # "duration_control": False,
     # "num_references": 3,
     # "reference_selection": "top",
     # "exclude_references_from_targets": True,
     # "reference_aggregation": "gated",
-    # "attention_dim": 128,
-    # "attention_heads": 4,
     # "pooling_mode": "attentive",
-    # "absolute_aux_loss_weight": 0.0,
-    # "exemplar_aux_loss_weight": 0.0,
+    # "attention_learning_rate": 1e-4,
     # "huber_delta": 0.5,
     # "max_epochs": 200,
     # "selection_metric": "ccc",
-    # "ccc_smoothing_factor": 0.5,
+    # "require_train_improvement": False,
     # "selection_min_delta": 0.0,
 }
 
 PRESETS = {
-    "mean_fusion": {
-        "prediction_mode": "fused",
-        "use_absolute_branch": True,
-        "consistency_loss_weight": 0.10,
-    },
     "direct": {
-        "preset_name": "native_100pct_absolute_only_matched",
         "prediction_mode": "absolute_only",
         "use_absolute_branch": True,
-        "consistency_loss_weight": 0.0,
-        "run_mode": "restart",
-        "resume_from_last_checkpoint": True,
     },
     "exemplar": {
         "prediction_mode": "exemplar_only",
         "use_absolute_branch": False,
-        "consistency_loss_weight": 0.0,
     },
 }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run full-video regression on LASANA.")
+    parser = argparse.ArgumentParser(
+        description="Run duration-plus-video residual regression on LASANA."
+    )
     required = parser.add_argument_group("required inputs")
     required.add_argument(
         "--lasana-root",
@@ -102,14 +90,15 @@ def main() -> None:
     optional = parser.add_argument_group("optional run settings")
     optional.add_argument(
         "--preset",
+        "--head",
         choices=PRESETS,
         default=DEFAULT_PRESET,
-        help="Scoring formulation (default: mean_fusion).",
+        help="Residual scoring formulation (default: direct).",
     )
     optional.add_argument(
         "--frame-cache-root",
         type=Path,
-        help="JPEG cache directory (default: FrameGridCache under the LASANA root).",
+        help="JPEG cache directory (default: FrameGridCache_FixedCountResampled under the LASANA root).",
     )
     optional.add_argument(
         "--tasks",
@@ -129,31 +118,31 @@ def main() -> None:
     optional.add_argument(
         "--run-mode",
         choices=("auto", "restart", "evaluate"),
-        help="Override the preset's run mode (direct: restart; others: auto).",
+        default="auto",
+        help="Use normal recovery (default), start fresh, or evaluate a saved checkpoint.",
     )
     args = parser.parse_args()
 
-    import exaqa_lasana_watchdog_v2 as runner
+    from lasana_osat.trainers import duration_residual as runner
 
-    preset = PRESETS[args.preset]
     lasana_root = args.lasana_root.expanduser()
-    frame_cache_root = args.frame_cache_root or lasana_root / "FrameGridCache"
+    frame_cache_root = args.frame_cache_root or lasana_root / "FrameGridCache_FixedCountResampled"
     launch_config = {
-        **FULL_VIDEO_CONFIG,
-        **preset,
+        **RESIDUAL_CONFIG,
+        **PRESETS[args.preset],
         "lasana_root": str(lasana_root),
-        "output_root": str(args.output_root.expanduser()),
+        "output_root": str(args.output_root.expanduser() / args.preset),
         "frame_cache_root": str(frame_cache_root.expanduser()),
-        "run_mode": args.run_mode or preset.get("run_mode", "auto"),
+        "run_mode": args.run_mode,
     }
     print(f"Loaded runner from {runner.__file__}", flush=True)
     print(f"Runner version {runner.CODE_VERSION}", flush=True)
 
     for task_name in args.tasks:
         for seed in args.seeds:
-            print(f"{args.preset} | {task_name} | seed {seed}", flush=True)
+            print(f"Duration residual | {args.preset} | {task_name} | seed {seed}", flush=True)
             config = {**launch_config, "task_name": task_name, "seed": seed}
-            output_directory = runner.train_lasana_x3d_xs_abs_exemplar_fusion(config)
+            output_directory = runner.train_lasana_duration_visual_residual(config)
             print(f"Results in {output_directory}", flush=True)
 
 

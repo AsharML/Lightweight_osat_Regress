@@ -44,6 +44,12 @@ Sampling
 The supplied runner uses the native X3D-XS temporal input convention:
 4 consecutive frames from a 2.5-Hz cached frame grid. Clip counts and sampling
 ratios come directly from the runner configuration.
+Clip-start policies can be configured independently of augmentation through
+``train_sampling_policy``, ``reference_train_sampling_policy``, and
+``eval_sampling_policy``. Each accepts ``random_stratified`` or
+``deterministic_stratified``. Defaults are random for training targets and
+deterministic for training references and evaluation. Training references keep
+``train=True`` so their augmentation is refreshed each epoch.
 
 Recovery
 --------
@@ -85,21 +91,28 @@ from tqdm import tqdm
 
 # Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
 # from Step 2. Keep both files in the same directory.
-from x3d_xs_stage4_direct_lasana import (
+from lasana_osat.core import (
     TASK_DEFAULT_LR,
     X3D_XS_SPEC,
     LasanaRecord,
     LasanaX3DVideoDataset,
     TrainableX3DXS,
     _amp_context,
+    _apply_consistent_clip_augmentation,
     _atomic_torch_save,
+    _center_crop_clip,
+    _clip_augmentation_parameters,
+    _clips_uint8_to_tensor,
     _history_indicates_early_stop,
     _is_recoverable_loader_error,
     _load_history,
     _load_training_checkpoint,
     _make_loader,
+    _read_cached_jpeg_rgb,
+    _resolve_clip_count,
     _restore_rng_state,
     _shutdown_loader,
+    _stratified_starts,
     _worker_fallback_sequence,
     _write_crash_report,
     cache_one_video_frame_grid,
@@ -114,7 +127,7 @@ from x3d_xs_stage4_direct_lasana import (
 )
 
 
-CODE_VERSION = "2026-08-03-exaqa-native2048-errors-watchdog-v3"
+CODE_VERSION = "2026-10-24-exaqa-watchdog-configurable-stratified-v4"
 
 
 _WATCHDOG_HEARTBEAT_PATH: Optional[Path] = None
@@ -1228,13 +1241,111 @@ def build_reference_feature_bank(
     }
 
 
+def _normalize_sampling_policy(value: object) -> str:
+    policy = str(value).strip().lower()
+    if policy not in {"random_stratified", "deterministic_stratified"}:
+        raise ValueError(
+            "sampling_policy must be 'random_stratified' or "
+            "'deterministic_stratified'."
+        )
+    return policy
+
+
 class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
-    """Add duration and the task-specific binary error to each sample."""
+    """Full-video clips with clip-start selection independent of augmentation.
+
+    ``train`` controls augmentation and the train/evaluation clip budget.
+    ``sampling_policy`` controls whether starts within the strata are random
+    or deterministic. In particular, augmented training references can use
+    deterministic starts while keeping ``train=True``.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[LasanaRecord],
+        frame_dirs: Dict[str, str],
+        score_mean: float,
+        score_std: float,
+        train: bool,
+        config: dict,
+        sampling_policy: Optional[str] = None,
+    ):
+        if sampling_policy is None:
+            key = "train_sampling_policy" if train else "eval_sampling_policy"
+            default = "random_stratified" if train else "deterministic_stratified"
+            sampling_policy = config.get(key, default)
+        self.sampling_policy = _normalize_sampling_policy(sampling_policy)
+        super().__init__(
+            records, frame_dirs, score_mean, score_std, train=train, config=config
+        )
 
     def __getitem__(self, index: int) -> dict:
-        sample = super().__getitem__(index)
+        backend = str(self.config.get("augmentation_backend", "cpu")).strip().lower()
+        if backend not in {"cpu", "gpu"}:
+            raise ValueError("augmentation_backend must be 'cpu' or 'gpu'.")
+
         record = self.records[index]
         files = self.frame_files[record.recording_id]
+        count = _resolve_clip_count(len(files), self.train, self.config)
+        starts = _stratified_starts(
+            len(files) - self.frames_per_clip,
+            count,
+            randomize=self.sampling_policy == "random_stratified",
+        )
+
+        # Keep the shared dataset's preprocessing and clip-count rules; only
+        # the random/deterministic choice above is independent of self.train.
+        clip_arrays: List[np.ndarray] = []
+        augment_probability = float(self.config.get("augmentation_probability", 0.9))
+        for start in starts:
+            images = [
+                _read_cached_jpeg_rgb(files[int(start) + offset], self.config)
+                for offset in range(self.frames_per_clip)
+            ]
+            if self.train and random.random() < augment_probability:
+                if backend == "cpu":
+                    frame_h, frame_w = images[0].shape[:2]
+                    params = _clip_augmentation_parameters(
+                        self.config, frame_h, frame_w, self.crop_size
+                    )
+                    clip = _apply_consistent_clip_augmentation(
+                        images, params, self.crop_size
+                    )
+                else:
+                    # CUDA augmentation remains in prepare_clips().
+                    cache_size = int(
+                        self.config.get("frame_cache_size", X3D_XS_SPEC["cache_size"])
+                    )
+                    clip = _center_crop_clip(images, cache_size)
+            else:
+                clip = _center_crop_clip(
+                    images,
+                    self.crop_size
+                    if backend == "cpu"
+                    else int(self.config.get("frame_cache_size", 224)),
+                )
+            clip_arrays.append(clip)
+
+        clips_np = np.stack(clip_arrays, axis=0)
+        if backend == "cpu":
+            clips = _clips_uint8_to_tensor(clips_np)
+        else:
+            clips = (
+                torch.from_numpy(clips_np)
+                .permute(0, 4, 1, 2, 3)
+                .contiguous()
+            )
+        normalized_score = (record.score - self.score_mean) / self.score_std
+        sample = {
+            "clips": clips,
+            "target": torch.tensor([normalized_score], dtype=torch.float32),
+            "raw_target": torch.tensor([record.score], dtype=torch.float32),
+            "recording_id": record.recording_id,
+            "split": record.split,
+            "num_clips": int(clips.shape[0]),
+            "augmentation_backend": backend,
+            "sampling_policy": self.sampling_policy,
+        }
         grid_fps = max(
             float(
                 self.config.get(
@@ -1918,6 +2029,9 @@ def _reuse_checkpoint_config(config: dict, checkpoint: dict) -> dict:
         "eval_clips_per_video",
         "eval_sample_ratio",
         "max_eval_clips",
+        "train_sampling_policy",
+        "reference_train_sampling_policy",
+        "eval_sampling_policy",
         "augmentation_random_crop",
         "augmentation_probability",
         "augmentation_flip_probability",
@@ -2267,6 +2381,13 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
             )
             config = _reuse_checkpoint_config(config, metadata_checkpoint)
 
+    for key, default in (
+        ("train_sampling_policy", "random_stratified"),
+        ("reference_train_sampling_policy", "deterministic_stratified"),
+        ("eval_sampling_policy", "deterministic_stratified"),
+    ):
+        config[key] = _normalize_sampling_policy(config.get(key, default))
+
     saved_reference_ids = None
     if metadata_checkpoint is not None:
         saved_reference_ids = metadata_checkpoint.get("reference_ids")
@@ -2356,6 +2477,11 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         f"train ratio={config.get('train_sample_ratio', 0.0)} | "
         f"eval ratio={config.get('eval_sample_ratio', 0.0)}"
     )
+    print(
+        f"Clip-start policies: train targets={config['train_sampling_policy']} | "
+        f"train references={config['reference_train_sampling_policy']} | "
+        f"evaluation={config['eval_sampling_policy']}"
+    )
 
     # Normalize duration using official TRAIN recordings only.
     train_duration_values = _duration_seconds_from_frame_dirs(
@@ -2375,6 +2501,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=True,
         config=config,
+        sampling_policy=config["train_sampling_policy"],
     )
     train_eval_dataset = dataset_cls(
         train_records,
@@ -2383,6 +2510,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=False,
         config=config,
+        sampling_policy=config["eval_sampling_policy"],
     )
     val_dataset = dataset_cls(
         val_records,
@@ -2391,6 +2519,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=False,
         config=config,
+        sampling_policy=config["eval_sampling_policy"],
     )
     test_dataset = dataset_cls(
         test_records,
@@ -2399,6 +2528,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=False,
         config=config,
+        sampling_policy=config["eval_sampling_policy"],
     )
     reference_train_dataset = dataset_cls(
         reference_records,
@@ -2407,6 +2537,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=True,
         config=config,
+        sampling_policy=config["reference_train_sampling_policy"],
     )
     reference_eval_dataset = dataset_cls(
         reference_records,
@@ -2415,6 +2546,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
         score_std,
         train=False,
         config=config,
+        sampling_policy=config["eval_sampling_policy"],
     )
 
     model = X3DXSStage4MultiRefRegressor(config).to(device)
@@ -2659,7 +2791,7 @@ def _train_lasana_x3d_xs_multiref_attention_impl(config: dict) -> str:
 
                         # Reference features are refreshed from the current shared
                         # Stage-4 backbone once per epoch. Training references use
-                        # the same random 75%-coverage policy as target videos.
+                        # their configured starts and retain training augmentation.
                         train_reference_bank = build_reference_feature_bank(
                             model,
                             reference_train_dataset,
@@ -3228,7 +3360,8 @@ def train_lasana_x3d_xs_multiref_attention(config: dict) -> str:
             command = [
                 sys.executable,
                 "-u",
-                str(Path(__file__).resolve()),
+                "-m",
+                __name__,
                 "--watchdog-child",
                 str(config_path),
                 str(result_path),
@@ -3239,8 +3372,20 @@ def train_lasana_x3d_xs_multiref_attention(config: dict) -> str:
                 f"{max_restarts + 1}; stall timeout={stall_seconds:.0f}s.",
                 flush=True,
             )
+            # The child runs this module with ``-m``; make sure the package
+            # root (src/) is importable even without an editable install.
+            child_env = dict(os.environ)
+            child_env["PYTHONPATH"] = os.pathsep.join(
+                part
+                for part in (
+                    str(Path(__file__).resolve().parents[2]),
+                    os.environ.get("PYTHONPATH", ""),
+                )
+                if part
+            )
             process = subprocess.Popen(
                 command,
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

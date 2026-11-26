@@ -1,7 +1,13 @@
 """Run Paper 2 fixed-count GRS regression. See README.md for setup and examples."""
 
 import argparse
+import sys
 from pathlib import Path
+
+# Allow running from a checkout without ``pip install -e .``.
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
 
 TASKS = ("BalloonResection", "PegTransfer", "SutureAndKnot", "CircleCutting")
@@ -113,7 +119,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    import exaqa_lasana_variable_duration_control_fix as runner
+    from lasana_osat.trainers import fixed_count as runner
 
     lasana_root = args.lasana_root.expanduser()
     frame_cache_root = args.frame_cache_root or lasana_root / "FrameGridCache_FixedCountResampled"

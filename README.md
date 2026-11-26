@@ -5,7 +5,7 @@ rating score (GRS) from full-length left-camera recordings.
 
 ## Full-video launcher
 
-[run_full_video_regression.py](run_full_video_regression.py) runs all three
+[scripts/run_full_video.py](scripts/run_full_video.py) runs all three
 full-video formulations. Mean Fusion + Consistency is the default preset.
 
 | Preset | Formulation | Score prediction | Consistency weight |
@@ -16,10 +16,23 @@ full-video formulations. Mean Fusion + Consistency is the default preset.
 
 ## Setup
 
-Place the full-video launcher beside `exaqa_lasana_watchdog_v2.py` and
-`x3d_xs_stage4_direct_lasana.py`. The settings follow the
-configurable-stratified v4 watchdog. The launcher prints the loaded module
-path and version.
+Install the package from the repository root (or run the launchers directly
+from a checkout; they add `src/` to the import path):
+
+```bash
+pip install -e .
+```
+
+| Path | Contents |
+|---|---|
+| `src/lasana_osat/core.py` | Shared data loading, frame caching, sampling, augmentation, X3D-XS wrapper, metrics |
+| `src/lasana_osat/trainers/full_video.py` | Full-video trainer (configurable-stratified v4 watchdog) |
+| `src/lasana_osat/trainers/fixed_count.py` | Fixed-count trainer |
+| `src/lasana_osat/trainers/duration_residual.py` | Duration-plus-video residual trainer |
+| `scripts/` | Experiment launchers; `scripts/figures/` holds the figure scripts |
+| `notebooks/` | Exploratory notebooks |
+
+Each launcher prints the loaded module path and version.
 
 The paper used Python 3.12.9 and PyTorch 2.10.0 on an NVIDIA RTX 4090. The
 runner uses CUDA with bfloat16 mixed precision and imports torchvision,
@@ -38,9 +51,9 @@ Replace `LASANA_ROOT` and `RESULTS_ROOT` with local paths. These commands
 run Balloon Resection at seed 139.
 
 ```bash
-python run_full_video_regression.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/mean_fusion" --tasks BalloonResection --seeds 139
-python run_full_video_regression.py --preset direct --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/direct_regression" --tasks BalloonResection --seeds 139
-python run_full_video_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/exemplar_relative" --tasks BalloonResection --seeds 139
+python scripts/run_full_video.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/mean_fusion" --tasks BalloonResection --seeds 139
+python scripts/run_full_video.py --preset direct --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/direct_regression" --tasks BalloonResection --seeds 139
+python scripts/run_full_video.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/exemplar_relative" --tasks BalloonResection --seeds 139
 ```
 
 | Optional argument | Default or use |
@@ -94,13 +107,10 @@ shared overrides once and lists the settings specific to each preset.
 
 ## Fixed-count sampling
 
-[run_fixed_count_regression.py](run_fixed_count_regression.py) runs the two
-fixed-count GRS models in Paper 2, Sections 2.3.2 and 2.6.2. Place the attached
-trainer beside the launcher under its import name
-`exaqa_lasana_variable_duration_control_fix.py`, together with
-`x3d_xs_stage4_direct_lasana.py`. Use the trainer revision that sets
-`train=True` for `reference_train_dataset`. The older copy has the same
-version string and disables training-reference augmentation.
+[scripts/run_fixed_count.py](scripts/run_fixed_count.py) runs the two
+fixed-count GRS models in Paper 2, Sections 2.3.2 and 2.6.2, using
+`lasana_osat.trainers.fixed_count`. This trainer sets `train=True` for
+`reference_train_dataset`, so training references are augmented.
 
 ### Run a formulation
 
@@ -114,9 +124,9 @@ Resection configurations and the exemplar notebook runs.
 | `exemplar` | Exemplar-Relative Regression using three training references |
 
 ```bash
-python run_fixed_count_regression.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
-python run_fixed_count_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
-python run_fixed_count_regression.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks PegTransfer CircleCutting --seeds 358
+python scripts/run_fixed_count.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
+python scripts/run_fixed_count.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks BalloonResection --seeds 139
+python scripts/run_fixed_count.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/fixed_count" --tasks PegTransfer CircleCutting --seeds 358
 ```
 
 Use `--preset direct` to select the default explicitly. Existing commands
@@ -183,9 +193,8 @@ task, while the real-time interval between sampled frames varies by recording.
 
 ## Duration-plus-video residual assessment
 
-Place [run_duration_residual.py](run_duration_residual.py) beside
-`exaqa_lasana_duration_visual_residual_fix.py` and
-`x3d_xs_stage4_direct_lasana.py`. First generate the fixed-count cache above.
+[scripts/run_duration_residual.py](scripts/run_duration_residual.py) uses
+`lasana_osat.trainers.duration_residual`. First generate the fixed-count cache above.
 The residual trainer reads the cached JPEGs, clip budget, and original
 recording duration from that cache and its `metadata.json` files. The
 default cache is `FrameGridCache_FixedCountResampled` under the LASANA root.
@@ -202,8 +211,8 @@ Regression is the default, matching the saved residual run.
 | `exemplar` | Exemplar-Relative Regression using three training references |
 
 ```bash
-python run_duration_residual.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
-python run_duration_residual.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
+python scripts/run_duration_residual.py --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
+python scripts/run_duration_residual.py --preset exemplar --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/residual" --tasks BalloonResection --seeds 139
 ```
 
 Use `--preset direct` to select the default explicitly. Existing commands

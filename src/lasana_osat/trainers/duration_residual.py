@@ -1,10 +1,17 @@
 """
-Stage-4 X3D variable-duration-controlled LASANA score regression and
-video-level error recognition with either the absolute or exemplar head.
+Step 3B: duration baseline plus a visual residual for LASANA GRS regression.
 
-This is Step 6 in the proposed experimental sequence:
+The experiment answers one narrow question: does video explain GRS variation
+that a duration-only model cannot explain?  For each task, the script:
 
-    Stage-4 X3D + absolute target branch + exemplar cross-attention
+1. fits ``GRS = intercept + slope * duration_seconds`` on official TRAIN only,
+2. defines ``visual_residual = actual_GRS - duration_prediction``,
+3. trains one X3D score branch to predict that residual, and
+4. reconstructs ``final_GRS = duration_prediction + visual_residual_prediction``.
+
+Duration is deliberately not supplied to the neural network.  It enters only
+through the frozen, training-only linear baseline.  The visual model therefore
+cannot improve by simply relearning duration.
 
 There is no TCN. Each video is represented as a sequence of X3D clip tokens.
 The original pretrained X3D representation is retained,
@@ -15,15 +22,14 @@ tokens. The target tokens feed two branches:
 2. an exemplar branch that uses multi-head cross-attention against labelled
    training references and predicts reference-relative score differences.
 
-The same two visual branches also predict the representative binary LASANA
-error for the selected task. Error logits are fused separately from the score
-predictions. Duration is never supplied to the error heads. The script supports
-joint score/error training, score-only ablation, and error-only training that
-matches the LASANA benchmark objective and checkpoint-selection strategy.
+Only score regression is active.  Error heads and error losses are disabled.
+The recommended first run is Peg Transfer with the exemplar-only branch,
+because that is the task where exemplar prediction previously improved most
+over absolute prediction while duration alone was already strong.
 
 Backbone policy
 ---------------
-* ``x3d_variant`` selects ``x3d_xs`` or ``x3d_m`` (default: ``x3d_xs``).
+* ``x3d_variant`` selects ``x3d_xs`` or ``x3d_m`` (default: ``x3d_m``).
 * The X3D stem and residual stages 1-3 are frozen.
 * X3D residual stage 4 and the original X3D head are trainable.
 * The attention/projection/pooling/regression modules are trainable.
@@ -42,17 +48,15 @@ Reference policy
 
 Sampling
 --------
-The fixed observation budget K is derived from the median number of frames
-that the official TRAIN videos would contain on the 2.5-Hz frame grid. The raw
-source videos are then uniformly resampled once to exactly K *
-``frames_per_clip`` distinct cached frames. Every target, reference, validation
-video, and test video therefore contributes exactly K clips without padding or
-forced source-frame reuse. The K clip starts are distributed across the full
-resampled recording: training targets choose one random start per temporal
-stratum on every epoch, whereas validation, test, and all references use
-deterministic stratum midpoints. Randomized starts can make adjacent training
-clips share cached frames, but the cached source-frame pool itself contains no
-repeated indices.
+The sampled frame-grid rate is configurable through ``sample_fps`` (default:
+4 Hz), and ``frames_per_clip`` is independently configurable (default: 16).
+The fixed observation budget K is derived from the median cached-grid duration
+of official TRAIN videos only. Every target, reference, validation video, and
+test video contributes exactly K clips. Each clip contains consecutive cached
+frames, while the K clip starts are distributed across the complete recording:
+training chooses one random start per temporal stratum on every epoch and
+evaluation uses deterministic stratum midpoints. This preserves full-procedure
+coverage without taking one contiguous K-clip crop.
 
 Augmentation
 ------------
@@ -100,12 +104,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
-from torchvision.transforms import InterpolationMode
-from torchvision.transforms import functional as TF
 
 # Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
 # from Step 2. Keep both files in the same directory.
-from x3d_xs_stage4_direct_lasana import (
+from lasana_osat.core import (
     TASK_DEFAULT_LR,
     LasanaRecord,
     LasanaX3DVideoDataset,
@@ -125,16 +127,19 @@ from x3d_xs_stage4_direct_lasana import (
     _shutdown_loader,
     _worker_fallback_sequence,
     _write_crash_report,
+    cache_one_video_frame_grid,
     canonical_lasana_task,
     compute_metrics,
     count_parameters,
     discover_lasana_records,
     freeze_batchnorm_stats,
     set_reproducible_seed,
+    prepare_clips,
+    
 )
 
 
-CODE_VERSION = "2026-08-28-exaqa-fixed-k-source-resampling-gpu-aug-v3"
+CODE_VERSION = "2026-11-26-duration-visual-residual-train-ols-augmented-refs-v2"
 
 
 X3D_VARIANT_SPECS = {
@@ -154,20 +159,14 @@ def _normalize_x3d_variant(value: object) -> str:
 
 def _configure_x3d_sampling(config: dict) -> None:
     """Resolve backbone and temporal settings before caching or model creation."""
-    variant = _normalize_x3d_variant(config.get("x3d_variant", "x3d_xs"))
-    variant_spec = X3D_VARIANT_SPECS[variant]
+    variant = _normalize_x3d_variant(config.get("x3d_variant", "x3d_m"))
     sample_fps = float(
-        config.get(
-            "sample_fps",
-            config.get("frame_grid_fps", variant_spec["native_grid_fps"]),
-        )
+        config.get("sample_fps", config.get("frame_grid_fps", 4.0))
     )
-    frames_per_clip = int(
-        config.get("frames_per_clip", variant_spec["native_num_frames"])
-    )
+    frames_per_clip = int(config.get("frames_per_clip", 16))
     candidate_stride = int(config.get("clip_candidate_stride_frames", 1))
     augmentation_backend = str(
-        config.get("augmentation_backend", "gpu")
+        config.get("augmentation_backend", "cpu")
     ).strip().lower()
     if sample_fps <= 0.0:
         raise ValueError("sample_fps must be positive.")
@@ -180,13 +179,12 @@ def _configure_x3d_sampling(config: dict) -> None:
 
     config["x3d_variant"] = variant
     config["sample_fps"] = sample_fps
-    # Retain the legacy aliases for model/config compatibility. The fixed-count
-    # cache itself is built directly from native source frames below.
+    # The existing frame-cache helper reads frame_grid_fps.
     config["frame_grid_fps"] = sample_fps
     config["frames_per_clip"] = frames_per_clip
     config["clip_candidate_stride_frames"] = candidate_stride
     config["augmentation_backend"] = augmentation_backend
-    config.setdefault("crop_size", variant_spec["crop_size"])
+    config.setdefault("crop_size", X3D_VARIANT_SPECS[variant]["crop_size"])
     if variant == "x3d_m":
         # Sixteen-frame 224-pixel clips are substantially heavier than the old
         # four-frame X3D-XS setting. These remain user-overridable.
@@ -222,510 +220,47 @@ def _cache_lasana_frame_grids_with_heartbeat(
     records: Sequence[LasanaRecord],
     config: dict,
 ) -> Dict[str, str]:
-    """Cache the fixed-count resampling pool for one recording at a time."""
+    """Cache one recording at a time so cache progress is also observable."""
     output: Dict[str, str] = {}
-    iterator = tqdm(records, desc="Caching LASANA fixed-count frame pools")
+    iterator = tqdm(records, desc="Caching LASANA X3D frame grids")
     for record in iterator:
         _watchdog_touch(force=True)
         output[record.recording_id] = str(
-            _cache_one_fixed_count_frame_pool(record, config)
+            cache_one_video_frame_grid(record, config)
         )
         _watchdog_touch(force=True)
     return output
 
-
-def _probe_source_video(record: LasanaRecord) -> dict:
-    """Return native video timing without decoding or caching the full video."""
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-    try:
-        source_fps = float(capture.get(cv2.CAP_PROP_FPS))
-        source_total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-    finally:
-        capture.release()
-
-    if not np.isfinite(source_fps) or source_fps <= 0.0:
-        raise RuntimeError(
-            f"Invalid source frame rate for {record.recording_id}: {source_fps}"
-        )
-    if source_total_frames <= 0:
-        raise RuntimeError(
-            f"Invalid source frame count for {record.recording_id}: "
-            f"{source_total_frames}"
-        )
-    return {
-        "source_fps": float(source_fps),
-        "source_total_frames": int(source_total_frames),
-        "duration_seconds": float(source_total_frames / source_fps),
-    }
-
-
-def _reference_grid_frame_count(source_metadata: dict, grid_fps: float) -> int:
-    """Replicate the existing frame-grid count without writing a 2.5-Hz cache."""
-    source_fps = float(source_metadata["source_fps"])
-    source_total_frames = int(source_metadata["source_total_frames"])
-    duration = float(source_metadata["duration_seconds"])
-    target_times = np.arange(
-        0.0,
-        max(duration, 1.0 / grid_fps),
-        1.0 / grid_fps,
-    )
-    target_indices = np.unique(
-        np.clip(
-            np.rint(target_times * source_fps).astype(np.int64),
-            0,
-            source_total_frames - 1,
-        )
-    )
-    return max(1, int(target_indices.size))
-
-
-def _resize_short_side_center_crop(
-    rgb: np.ndarray,
-    output_size: int,
-) -> np.ndarray:
-    """Apply the same cache preprocessing used by the original frame grid."""
-    height, width = rgb.shape[:2]
-    scale = float(output_size) / float(min(height, width))
-    new_height = max(output_size, int(round(height * scale)))
-    new_width = max(output_size, int(round(width * scale)))
-    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-    resized = cv2.resize(
-        rgb,
-        (new_width, new_height),
-        interpolation=interpolation,
-    )
-    top = max(0, (new_height - output_size) // 2)
-    left = max(0, (new_width - output_size) // 2)
-    crop = resized[top : top + output_size, left : left + output_size]
-    if crop.shape[:2] != (output_size, output_size):
-        crop = cv2.resize(
-            crop,
-            (output_size, output_size),
-            interpolation=cv2.INTER_LINEAR,
-        )
-    return np.ascontiguousarray(crop)
-
-
-def _fixed_count_frame_pool_dir(
-    record: LasanaRecord,
+def _cache_lasana_frame_grids_with_heartbeat(
+    records: Sequence[LasanaRecord],
     config: dict,
-) -> Path:
-    fixed_k = int(config["duration_controlled_fixed_k"])
-    cached_frames = int(config["duration_controlled_resampled_frames_per_video"])
-    output_size = int(config.get("frame_cache_size", 224))
-    tag = (
-        f"fixed_count_resampled_K{fixed_k}_N{cached_frames}_"
-        f"{output_size}px"
-    )
-    root = Path(
-        config.get("frame_cache_root")
-        or (Path(config["lasana_root"]) / "FrameGridCache")
-    )
-    return (
-        root
-        / record.task
-        / str(config.get("camera", "left"))
-        / tag
-        / record.recording_id
-    )
-
-
-def _cache_one_fixed_count_frame_pool(
-    record: LasanaRecord,
-    config: dict,
-) -> Path:
-    """Uniformly cache exactly 4K unique native-source frames for one video."""
-    output_dir = _fixed_count_frame_pool_dir(record, config)
-    metadata_path = output_dir / "metadata.json"
-    target_count = int(config["duration_controlled_resampled_frames_per_video"])
-    output_size = int(config.get("frame_cache_size", 224))
-    source_metadata_by_id = config.get(
-        "duration_controlled_source_video_metadata", {}
-    )
-    if record.recording_id not in source_metadata_by_id:
-        raise KeyError(
-            f"Source-video metadata is missing for {record.recording_id}."
-        )
-    source_metadata = source_metadata_by_id[record.recording_id]
-    source_total_frames = int(source_metadata["source_total_frames"])
-    source_fps = float(source_metadata["source_fps"])
-    if source_total_frames < target_count:
-        raise RuntimeError(
-            f"{record.recording_id} contains {source_total_frames} native frames, "
-            f"fewer than the {target_count} distinct frames required for K="
-            f"{int(config['duration_controlled_fixed_k'])}."
-        )
-
-    reuse = bool(config.get("reuse_frame_grid", True))
-    if reuse and metadata_path.exists():
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            cached_files = list(output_dir.glob("*.jpg"))
-            valid = (
-                metadata.get("video_path") == record.video_path
-                and int(metadata.get("source_total_frames", -1))
-                == source_total_frames
-                and abs(float(metadata.get("source_fps", -1.0)) - source_fps)
-                < 1e-6
-                and int(metadata.get("resampled_frames", -1)) == target_count
-                and int(metadata.get("output_size", -1)) == output_size
-                and len(cached_files) == target_count
-            )
-            if valid:
-                return output_dir
-        except Exception:
-            pass
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for old_frame in output_dir.glob("*.jpg"):
-        old_frame.unlink()
-
-    source_indices = np.rint(
-        np.linspace(
-            0.0,
-            float(source_total_frames - 1),
-            num=target_count,
-        )
-    ).astype(np.int64)
-    if np.unique(source_indices).size != target_count:
-        raise RuntimeError(
-            f"Uniform resampling produced repeated source indices for "
-            f"{record.recording_id}."
-        )
-
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-    jpeg_quality = int(config.get("frame_jpeg_quality", 90))
-    selected_position = 0
-    source_frame_index = 0
-    try:
-        while selected_position < target_count:
-            ok, bgr = capture.read()
-            if not ok:
-                break
-            wanted_index = int(source_indices[selected_position])
-            if source_frame_index == wanted_index:
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                image = _resize_short_side_center_crop(rgb, output_size)
-                output_path = output_dir / f"{selected_position:06d}.jpg"
-                bgr_output = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                written = cv2.imwrite(
-                    str(output_path),
-                    bgr_output,
-                    [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality],
-                )
-                if not written:
-                    raise RuntimeError(
-                        f"Could not write cached frame: {output_path}"
-                    )
-                selected_position += 1
-            source_frame_index += 1
-    finally:
-        capture.release()
-
-    if selected_position != target_count:
-        raise RuntimeError(
-            f"Only {selected_position}/{target_count} resampled frames could be "
-            f"cached for {record.recording_id}."
-        )
-
-    metadata = {
-        "recording_id": record.recording_id,
-        "video_path": record.video_path,
-        "source_fps": source_fps,
-        "source_total_frames": source_total_frames,
-        "duration_seconds": float(source_metadata["duration_seconds"]),
-        "k_source_fps": float(config["duration_controlled_k_source_fps"]),
-        "fixed_k": int(config["duration_controlled_fixed_k"]),
-        "frames_per_clip": int(config["frames_per_clip"]),
-        "resampled_frames": target_count,
-        "output_size": output_size,
-        "source_indices": source_indices.tolist(),
-    }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    return output_dir
-
-
-def _apply_consistent_gpu_augmentation(
-    clips: torch.Tensor,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    """Crop, augment, and normalize raw clips on the GPU for X3D."""
-    if clips.ndim != 5:
-        raise ValueError(
-            f"Expected [N,C,T,H,W], received {tuple(clips.shape)}."
-        )
-
-    crop_size = int(config.get("crop_size", 182))
-    augmentation_probability = float(
-        config.get("augmentation_probability", 0.90)
-    )
-    if clips.dtype == torch.uint8:
-        clips = clips.float().div_(255.0)
-    else:
-        clips = clips.float()
-
-    prepared_clips: List[torch.Tensor] = []
-    for clip_index in range(clips.shape[0]):
-        # [C,T,H,W] -> [T,C,H,W]. A single sampled transform is shared by all
-        # frames, preventing frame-to-frame augmentation flicker.
-        frames = clips[clip_index].permute(1, 0, 2, 3)
-        apply_augmentation = bool(
-            training
-            and torch.rand((), device=clips.device).item()
-            < augmentation_probability
-        )
-
-        if apply_augmentation:
-            if (
-                torch.rand((), device=clips.device).item()
-                < float(config.get("augmentation_flip_probability", 0.50))
-            ):
-                frames = TF.hflip(frames)
-
-            rotation = float(
-                config.get("augmentation_rotation_degrees", 5.0)
-            )
-            angle = float(
-                torch.empty((), device=clips.device)
-                .uniform_(-rotation, rotation)
-                .item()
-            )
-            scale = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_scale_min", 0.95)),
-                    float(config.get("augmentation_scale_max", 1.05)),
-                )
-                .item()
-            )
-            translate_pixels = float(
-                config.get("augmentation_translate_pixels", 6.0)
-            )
-            translate_x = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-            translate_y = int(
-                round(
-                    torch.empty((), device=clips.device)
-                    .uniform_(-translate_pixels, translate_pixels)
-                    .item()
-                )
-            )
-            frames = TF.affine(
-                frames,
-                angle=angle,
-                translate=[translate_x, translate_y],
-                scale=scale,
-                shear=[0.0, 0.0],
-                interpolation=InterpolationMode.BILINEAR,
-                fill=0.0,
-            )
-
-            brightness = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_brightness_min", 0.80)),
-                    float(config.get("augmentation_brightness_max", 1.20)),
-                )
-                .item()
-            )
-            contrast = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_contrast_min", 0.80)),
-                    float(config.get("augmentation_contrast_max", 1.20)),
-                )
-                .item()
-            )
-            saturation = float(
-                torch.empty((), device=clips.device)
-                .uniform_(
-                    float(config.get("augmentation_saturation_min", 0.80)),
-                    float(config.get("augmentation_saturation_max", 1.20)),
-                )
-                .item()
-            )
-            frames = TF.adjust_brightness(frames, brightness)
-            frames = TF.adjust_contrast(frames, contrast)
-            frames = TF.adjust_saturation(frames, saturation)
-            frames = frames.clamp_(0.0, 1.0)
-
-            height, width = frames.shape[-2:]
-            max_top = max(0, height - crop_size)
-            max_left = max(0, width - crop_size)
-            top = (
-                int(
-                    torch.randint(
-                        0,
-                        max_top + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_top > 0
-                else 0
-            )
-            left = (
-                int(
-                    torch.randint(
-                        0,
-                        max_left + 1,
-                        (),
-                        device=clips.device,
-                    ).item()
-                )
-                if max_left > 0
-                else 0
-            )
-            frames = TF.crop(
-                frames,
-                top=top,
-                left=left,
-                height=crop_size,
-                width=crop_size,
-            )
-        else:
-            frames = TF.center_crop(
-                frames,
-                output_size=[crop_size, crop_size],
-            )
-
-        prepared_clips.append(frames.permute(1, 0, 2, 3))
-
-    clips = torch.stack(prepared_clips, dim=0)
-    mean = torch.tensor(
-        [0.45, 0.45, 0.45],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-    std = torch.tensor(
-        [0.225, 0.225, 0.225],
-        dtype=clips.dtype,
-        device=clips.device,
-    ).view(1, 3, 1, 1, 1)
-    return (clips - mean) / std
-
-def _apply_consistent_gpu_augmentation(
-    clips: torch.Tensor,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    if clips.ndim != 5:
-        raise ValueError(f"Expected [N,C,T,H,W], received {tuple(clips.shape)}.")
-
-    crop_size = int(config.get("crop_size", 182))
-    batch_size = clips.shape[0]
-
-    if clips.dtype == torch.uint8:
-        clips = clips.float().div_(255.0)
-    else:
-        clips = clips.float()
-
-    prepared_clips: List[torch.Tensor] = []
-
-    # 1. Pre-compute all random parameters on the CPU
-    if training:
-        aug_prob = float(config.get("augmentation_probability", 0.90))
-        apply_aug = (torch.rand(batch_size) < aug_prob).tolist()
-        
-        flip_prob = float(config.get("augmentation_flip_probability", 0.50))
-        do_flip = (torch.rand(batch_size) < flip_prob).tolist()
-
-        rot = float(config.get("augmentation_rotation_degrees", 5.0))
-        angles = torch.empty(batch_size).uniform_(-rot, rot).tolist()
-
-        scale_min = float(config.get("augmentation_scale_min", 0.95))
-        scale_max = float(config.get("augmentation_scale_max", 1.05))
-        scales = torch.empty(batch_size).uniform_(scale_min, scale_max).tolist()
-
-        trans_px = float(config.get("augmentation_translate_pixels", 6.0))
-        trans_x = torch.empty(batch_size).uniform_(-trans_px, trans_px).round().int().tolist()
-        trans_y = torch.empty(batch_size).uniform_(-trans_px, trans_px).round().int().tolist()
-
-        bright_min = float(config.get("augmentation_brightness_min", 0.80))
-        bright_max = float(config.get("augmentation_brightness_max", 1.20))
-        brightness = torch.empty(batch_size).uniform_(bright_min, bright_max).tolist()
-
-        # Generate contrast and saturation similarly...
-        
-        # Determine crop coordinates (assuming uniform clip dimensions)
-        height, width = clips.shape[-2:]
-        max_top = max(0, height - crop_size)
-        max_left = max(0, width - crop_size)
-        
-        tops = torch.randint(0, max_top + 1, (batch_size,)).tolist() if max_top > 0 else [0] * batch_size
-        lefts = torch.randint(0, max_left + 1, (batch_size,)).tolist() if max_left > 0 else [0] * batch_size
-    else:
-        apply_aug = [False] * batch_size
-
-    # 2. Execute the GPU loop without any blocking syncs
-    for i in range(batch_size):
-        frames = clips[i].permute(1, 0, 2, 3)
-        
-        if apply_aug[i]:
-            if do_flip[i]:
-                frames = TF.hflip(frames)
-
-            frames = TF.affine(
-                frames,
-                angle=angles[i],
-                translate=[trans_x[i], trans_y[i]],
-                scale=scales[i],
-                shear=[0.0, 0.0],
-                interpolation=InterpolationMode.BILINEAR,
-                fill=0.0,
-            )
-
-            frames = TF.adjust_brightness(frames, brightness[i])
-            # ... apply contrast and saturation ...
-            frames = frames.clamp_(0.0, 1.0)
-
-            frames = TF.crop(frames, top=tops[i], left=lefts[i], height=crop_size, width=crop_size)
-        else:
-            frames = TF.center_crop(frames, output_size=[crop_size, crop_size])
-
-        prepared_clips.append(frames.permute(1, 0, 2, 3))
-
-    clips = torch.stack(prepared_clips, dim=0)
+) -> Dict[str, str]:
+    """Find and link existing fixed-K cache directories without caching anything."""
+    output: Dict[str, str] = {}
+    root = Path(config.get("frame_cache_root"))
     
-    # Normalization logic remains identical
-    mean = torch.tensor([0.45, 0.45, 0.45], dtype=clips.dtype, device=clips.device).view(1, 3, 1, 1, 1)
-    std = torch.tensor([0.225, 0.225, 0.225], dtype=clips.dtype, device=clips.device).view(1, 3, 1, 1, 1)
+    print(f"\n[CACHE LINKING] Scanning for pre-existing fixed caches in {root}...")
+    iterator = tqdm(records, desc="Linking existing cache")
     
-    return (clips - mean) / std
-
-
-def prepare_clips(
-    clips: torch.Tensor,
-    device: torch.device,
-    config: dict,
-    training: bool,
-) -> torch.Tensor:
-    """Transfer clips and route preprocessing to the selected backend."""
-    backend = str(
-        config.get("augmentation_backend", "gpu")
-    ).strip().lower()
-    clips = clips.to(device, non_blocking=True)
-    if backend == "cpu":
-        # CPU dataset output is already augmented, cropped, and normalized.
-        return clips
-    if backend == "gpu":
-        return _apply_consistent_gpu_augmentation(
-            clips,
-            config=config,
-            training=training,
-        )
-    raise ValueError("augmentation_backend must be 'cpu' or 'gpu'.")
-
+    for record in iterator:
+        _watchdog_touch(force=True)
+        
+        # Recursively search the cache root for the recording_id folder
+        matches = list(root.rglob(record.recording_id))
+        valid_matches = [m for m in matches if m.is_dir() and (m / "metadata.json").exists()]
+        
+        if not valid_matches:
+            raise FileNotFoundError(
+                f"Could not find an existing cache directory containing metadata.json "
+                f"for {record.recording_id} inside {root}. "
+                "Ensure the variable duration code generated it first."
+            )
+            
+        # Link to the exact folder we found on disk
+        output[record.recording_id] = str(valid_matches[0])
+        _watchdog_touch(force=True)
+        
+    return output
 
 # Representative error targets used by the LASANA paper (one per task).
 LASANA_BASELINE_ERRORS = {
@@ -1796,6 +1331,8 @@ def build_reference_feature_bank(
     ids: List[str] = []
     raw_scores: List[float] = []
     normalized_scores: List[float] = []
+    actual_scores: List[float] = []
+    duration_predictions: List[float] = []
     normalized_durations: List[float] = []
     error_targets: List[float] = []
     clip_counts: List[int] = []
@@ -1832,6 +1369,10 @@ def build_reference_feature_bank(
         ids.append(str(sample["recording_id"]))
         raw_scores.append(float(sample["raw_target"].item()))
         normalized_scores.append(float(sample["target"].item()))
+        actual_scores.append(float(sample["actual_score"].item()))
+        duration_predictions.append(
+            float(sample["duration_baseline_prediction"].item())
+        )
         if "duration_norm" in sample:
             normalized_durations.append(float(sample["duration_norm"].item()))
         if "error_target" in sample:
@@ -1861,13 +1402,15 @@ def build_reference_feature_bank(
             else None
         ),
         "scores_raw": raw_scores,
+        "actual_scores": actual_scores,
+        "duration_predictions": duration_predictions,
         "ids": ids,
         "clip_counts": clip_counts,
     }
 
 
 class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
-    """Fixed-K, full-span stratified clips plus normalized video duration."""
+    """Fixed-K clips labelled with a training-only duration residual."""
 
     _VALID_POLICIES = {"random_stratified", "deterministic_stratified"}
 
@@ -1981,7 +1524,7 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
 
     def __getitem__(self, index: int) -> dict:
         backend = str(
-            self.config.get("augmentation_backend", "gpu")
+            self.config.get("augmentation_backend", "cpu")
         ).strip().lower()
         if backend not in {"cpu", "gpu"}:
             raise ValueError(
@@ -2001,15 +1544,7 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
                 _read_cached_jpeg_rgb(files[frame_start + offset], self.config)
                 for offset in range(self.frames_per_clip)
             ]
-            if backend == "gpu":
-                # Keep uint8 data compact in host memory. prepare_clips()
-                # performs the probability gate, temporally consistent GPU
-                # augmentation, final crop, conversion, and normalization.
-                clip = _center_crop_clip(
-                    images,
-                    int(self.config.get("frame_cache_size", 224)),
-                )
-            elif self.train and random.random() < augment_probability:
+            if self.train and random.random() < augment_probability:
                 if backend == "cpu":
                     frame_h, frame_w = images[0].shape[:2]
                     params = _clip_augmentation_parameters(
@@ -2018,8 +1553,21 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
                     clip = _apply_consistent_clip_augmentation(
                         images, params, self.crop_size
                     )
+                else:
+                    # Preserve the full cached frame for CUDA augmentation.
+                    # prepare_clips() applies one transform consistently to all
+                    # T frames and then crops/normalizes on the GPU.
+                    cache_size = int(
+                        self.config.get("frame_cache_size", 224)
+                    )
+                    clip = _center_crop_clip(images, cache_size)
             else:
-                clip = _center_crop_clip(images, self.crop_size)
+                clip = _center_crop_clip(
+                    images,
+                    self.crop_size
+                    if backend == "cpu"
+                    else int(self.config.get("frame_cache_size", 224)),
+                )
             clip_arrays.append(clip)
 
         clips_np = np.stack(clip_arrays, axis=0)
@@ -2034,11 +1582,32 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
                 .permute(0, 4, 1, 2, 3)
                 .contiguous()
             )
-        normalized_score = (record.score - self.score_mean) / self.score_std
+        # grid_fps = max(float(self.config["sample_fps"]), 1e-8)
+        # duration_seconds = float(len(files) / grid_fps)
+        # Read true duration from the fixed-cache metadata instead of counting files
+        metadata_path = Path(self.frame_dirs[record.recording_id]) / "metadata.json"
+        duration_seconds = float(json.loads(metadata_path.read_text(encoding="utf-8"))["duration_seconds"])
+        duration_intercept = float(
+            self.config["duration_baseline_intercept"]
+        )
+        duration_slope = float(
+            self.config["duration_baseline_slope_per_second"]
+        )
+        duration_prediction = duration_intercept + duration_slope * duration_seconds
+        residual_target = float(record.score) - duration_prediction
+        normalized_residual = (
+            residual_target - self.score_mean
+        ) / self.score_std
         sample = {
             "clips": clips,
-            "target": torch.tensor([normalized_score], dtype=torch.float32),
-            "raw_target": torch.tensor([record.score], dtype=torch.float32),
+            # ``target`` and ``raw_target`` are the visual-residual labels used
+            # by the absolute/exemplar model and its reference bank.
+            "target": torch.tensor([normalized_residual], dtype=torch.float32),
+            "raw_target": torch.tensor([residual_target], dtype=torch.float32),
+            "actual_score": torch.tensor([record.score], dtype=torch.float32),
+            "duration_baseline_prediction": torch.tensor(
+                [duration_prediction], dtype=torch.float32
+            ),
             "recording_id": record.recording_id,
             "split": record.split,
             "num_clips": int(clips.shape[0]),
@@ -2063,14 +1632,6 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
             "short_video_exception": False,
         }
 
-        source_metadata = self.config.get(
-            "duration_controlled_source_video_metadata", {}
-        ).get(record.recording_id)
-        if source_metadata is None:
-            raise KeyError(
-                f"Source-video timing is missing for {record.recording_id}."
-            )
-        duration_seconds = float(source_metadata["duration_seconds"])
         duration_mean = float(
             self.config.get("duration_mean_train", 0.0)
         )
@@ -2085,193 +1646,151 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
         sample["duration_norm"] = torch.tensor(
             [duration_norm], dtype=torch.float32
         )
-        labels = self.config.get("error_labels_by_id", {})
-        if record.recording_id not in labels:
-            raise KeyError(
-                f"No LASANA error label was loaded for {record.recording_id!r}."
-            )
-        sample["error_target"] = torch.tensor(
-            [float(labels[record.recording_id])], dtype=torch.float32
-        )
         return sample
-
 
 def _configure_variable_duration_control(
     train_records: Sequence[LasanaRecord],
     val_records: Sequence[LasanaRecord],
     test_records: Sequence[LasanaRecord],
+    frame_dirs: Dict[str, str],
     config: dict,
 ) -> None:
-    """Derive K at 2.5 Hz, then define one equal-size source-frame pool."""
+    """Bypass median grid calculations and read K directly from the existing cache metadata."""
+    fixed_k = int(config.get("duration_controlled_fixed_k", 0))
+    
+    # If set to 0, automatically extract it from the first available cache metadata
+    if fixed_k <= 0:
+        first_record = train_records[0]
+        metadata_path = Path(frame_dirs[first_record.recording_id]) / "metadata.json"
+        if not metadata_path.exists():
+            raise FileNotFoundError(f"Cannot auto-detect K: Missing metadata for {first_record.recording_id}")
+        
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        fixed_k = int(metadata["fixed_k"])
+        print(f"[AUTO-DETECT] Successfully read fixed_k={fixed_k} from cache metadata.")
+
     frames_per_clip = int(config["frames_per_clip"])
     candidate_stride = int(config.get("clip_candidate_stride_frames", 1))
-    if frames_per_clip <= 0:
-        raise ValueError("frames_per_clip must be positive.")
-    if candidate_stride <= 0:
-        raise ValueError("clip_candidate_stride_frames must be positive.")
-
-    k_source_fps = float(
-        config.get("duration_controlled_k_source_fps", 2.5)
-    )
-    if k_source_fps <= 0.0:
-        raise ValueError("duration_controlled_k_source_fps must be positive.")
-
-    records_by_id = {
-        str(record.recording_id): record
-        for record in (*train_records, *val_records, *test_records)
-    }
-    source_metadata_by_id = {
-        recording_id: _probe_source_video(record)
-        for recording_id, record in records_by_id.items()
-    }
-
-    train_counts: List[Tuple[int, str, int]] = []
-    for record in train_records:
-        reference_frame_count = _reference_grid_frame_count(
-            source_metadata_by_id[str(record.recording_id)],
-            k_source_fps,
-        )
-        num_clips = int(math.ceil(reference_frame_count / frames_per_clip))
-        if num_clips <= 0:
-            raise RuntimeError(f"No frames are available for {record.recording_id}.")
-        train_counts.append(
-            (num_clips, str(record.recording_id), reference_frame_count)
-        )
-    if not train_counts:
-        raise ValueError("Official TRAIN records are empty; cannot derive fixed K.")
-
-    median_reference_frames = float(np.median([item[2] for item in train_counts]))
-    requested_fixed_k = int(config.get("duration_controlled_fixed_k", 0) or 0)
-    existing_k_source = config.get("duration_controlled_k_source")
-    fixed_k = (
-        requested_fixed_k
-        if requested_fixed_k > 0
-        else int(math.ceil(median_reference_frames / frames_per_clip))
-    )
-    k_source = (
-        str(existing_k_source)
-        if requested_fixed_k > 0 and existing_k_source
-        else (
-            "explicit duration_controlled_fixed_k override"
-            if requested_fixed_k > 0
-            else (
-                f"median {k_source_fps:g}-Hz-equivalent frame count across "
-                "official TRAIN videos"
-            )
-        )
-    )
-    nearest_distance = min(
-        abs(item[2] - median_reference_frames) for item in train_counts
-    )
-    source_records = sorted(
-        recording_id for _, recording_id, num_frames in train_counts
-        if abs(num_frames - median_reference_frames) == nearest_distance
-    )
-
-    resampled_frame_count = int(fixed_k * frames_per_clip)
-    candidate_count = (
-        1 + (resampled_frame_count - frames_per_clip) // candidate_stride
-    )
-    if candidate_count < fixed_k:
-        raise RuntimeError(
-            f"The resampled pool would provide only {candidate_count} valid "
-            f"starts for K={fixed_k}. Reduce clip_candidate_stride_frames."
-        )
-
-    insufficient_videos: Dict[str, List[dict]] = {}
-    for split_name, split_records in (
-        ("train", train_records),
-        ("validation", val_records),
-        ("test", test_records),
-    ):
-        insufficient_records: List[dict] = []
-        for record in split_records:
-            source_frame_count = int(
-                source_metadata_by_id[str(record.recording_id)][
-                    "source_total_frames"
-                ]
-            )
-            if source_frame_count < resampled_frame_count:
-                insufficient_records.append(
-                    {
-                        "recording_id": str(record.recording_id),
-                        "source_frame_count": source_frame_count,
-                    }
-                )
-        insufficient_videos[split_name] = insufficient_records
-
-    all_insufficient = [
-        (split_name, item)
-        for split_name, items in insufficient_videos.items()
-        for item in items
-    ]
-    if all_insufficient:
-        examples = ", ".join(
-            f"{split}/{item['recording_id']} "
-            f"({item['source_frame_count']} native frames)"
-            for split, item in all_insufficient[:10]
-        )
-        raise RuntimeError(
-            f"Fixed K={fixed_k} requires {resampled_frame_count} distinct source "
-            f"frames, but {len(all_insufficient)} video(s) contain fewer: "
-            f"{examples}. No source-frame repetition is permitted."
-        )
-
+    
     config["contiguous_duration_control"] = False
     config["variable_duration_control"] = True
-    config["duration_controlled_fixed_k"] = int(fixed_k)
-    config["duration_controlled_k_source"] = k_source
-    config["duration_controlled_k_source_fps"] = k_source_fps
-    config["duration_controlled_k_source_value_frames"] = median_reference_frames
-    config["duration_controlled_k_source_recording_ids"] = source_records
+    config["duration_controlled_fixed_k"] = fixed_k
     config["duration_controlled_frames_per_clip"] = frames_per_clip
     config["duration_controlled_candidate_stride_frames"] = candidate_stride
-    config["duration_controlled_resampled_frames_per_video"] = (
-        resampled_frame_count
-    )
-    config["duration_controlled_source_video_metadata"] = source_metadata_by_id
-    config["duration_controlled_cache_strategy"] = (
-        "uniformly select K*frames_per_clip distinct frames from the native "
-        "source video before epoch-wise clip-start sampling"
-    )
     config["duration_controlled_sampling_policy"] = (
-        "one start per full-resampled-video temporal stratum; random for "
-        "training targets and deterministic midpoint for evaluation and references"
+        "random start within fixed-cache strata for training; deterministic for eval"
     )
-    config["duration_controlled_insufficient_videos"] = insufficient_videos
-    print(
-        "[VARIABLE DURATION CONTROL] "
-        f"K={fixed_k} full-span clips/video; each source video is uniformly "
-        f"resampled to {resampled_frame_count} distinct cached frames "
-        f"({frames_per_clip}/clip). K source: {k_source}; official-TRAIN "
-        f"median={median_reference_frames:g} frames at {k_source_fps:g} Hz. "
-        "Training targets randomize one start per temporal stratum; validation, "
-        "test, and references use stratum midpoints. Nearest median source "
-        "record(s): "
-        + ", ".join(source_records)
-    )
-
+    print(f"[VARIABLE DURATION CONTROL] Reading pre-computed fixed cache for K={fixed_k}.")
 
 def _duration_seconds_from_frame_dirs(
     records: Sequence[LasanaRecord],
     frame_dirs: Dict[str, str],
     config: dict,
 ) -> List[float]:
-    source_metadata_by_id = config.get(
-        "duration_controlled_source_video_metadata", {}
-    )
+    """Read true duration from the fixed-cache metadata instead of counting JPEGs."""
     values: List[float] = []
     for record in records:
-        metadata = source_metadata_by_id.get(str(record.recording_id))
-        if metadata is None:
-            metadata_path = Path(frame_dirs[record.recording_id]) / "metadata.json"
-            if not metadata_path.exists():
-                raise KeyError(
-                    f"Duration metadata is missing for {record.recording_id}."
-                )
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata_path = Path(frame_dirs[record.recording_id]) / "metadata.json"
+        if not metadata_path.exists():
+            raise FileNotFoundError(f"Missing metadata.json for {record.recording_id}")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         values.append(float(metadata["duration_seconds"]))
     return values
+
+
+def _fit_train_only_duration_baseline(
+    train_records: Sequence[LasanaRecord],
+    frame_dirs: Dict[str, str],
+    config: dict,
+) -> Dict[str, float]:
+    """Fit an intercept-plus-duration OLS model on official TRAIN only.
+
+    The fitted coefficients are frozen before validation/test residuals are
+    created.  On resume, recomputed coefficients must match the checkpointed
+    values so a changed cache or dataset cannot silently redefine the target.
+    """
+    baseline_type = str(
+        config.get("duration_baseline_type", "linear_ols")
+    ).strip().lower()
+    if baseline_type not in {"linear_ols", "ols", "linear"}:
+        raise ValueError(
+            "duration_baseline_type must be 'linear_ols'."
+        )
+
+    durations = np.asarray(
+        _duration_seconds_from_frame_dirs(train_records, frame_dirs, config),
+        dtype=np.float64,
+    )
+    scores = np.asarray(
+        [float(record.score) for record in train_records],
+        dtype=np.float64,
+    )
+    if durations.size < 2:
+        raise RuntimeError(
+            "At least two official TRAIN recordings are required to fit the "
+            "duration baseline."
+        )
+
+    duration_mean = float(np.mean(durations))
+    centered_duration = durations - duration_mean
+    denominator = float(np.dot(centered_duration, centered_duration))
+    if denominator <= np.finfo(np.float64).eps:
+        slope = 0.0
+    else:
+        centered_scores = scores - float(np.mean(scores))
+        slope = float(np.dot(centered_duration, centered_scores) / denominator)
+    intercept = float(np.mean(scores) - slope * duration_mean)
+    duration_predictions = intercept + slope * durations
+    residuals = scores - duration_predictions
+    residual_mean = float(np.mean(residuals))
+    residual_std_unclamped = float(np.std(residuals, ddof=0))
+    if residual_std_unclamped <= 1e-8:
+        raise RuntimeError(
+            "The TRAIN duration baseline leaves essentially no residual "
+            "variance, so a visual-residual model is not identifiable."
+        )
+    residual_std = max(residual_std_unclamped, 1e-8)
+
+    computed = {
+        "duration_baseline_intercept": intercept,
+        "duration_baseline_slope_per_second": slope,
+        "residual_mean_train": residual_mean,
+        "residual_std_train": residual_std,
+    }
+    if bool(config.get("duration_baseline_fitted", False)):
+        for key, value in computed.items():
+            saved_value = float(config[key])
+            if not np.isclose(saved_value, value, rtol=1e-7, atol=1e-7):
+                raise RuntimeError(
+                    f"Recomputed {key}={value:.12g} does not match the "
+                    f"checkpoint value {saved_value:.12g}. The frame cache or "
+                    "training data changed; use a new output directory and "
+                    "run_mode='restart'."
+                )
+
+    config.update(computed)
+    config["duration_baseline_type"] = "linear_ols"
+    config["duration_baseline_fit_split"] = "official_train_only"
+    config["duration_baseline_fitted"] = True
+    config["residual_target_definition"] = (
+        "actual_grs_minus_train_only_duration_ols_prediction"
+    )
+    config["final_prediction_definition"] = (
+        "duration_ols_prediction_plus_visual_residual_prediction"
+    )
+
+    train_metrics = compute_metrics(scores, duration_predictions)
+    config["duration_baseline_train_metrics"] = {
+        key: float(value) for key, value in train_metrics.items()
+    }
+    print(
+        "[DURATION BASELINE: TRAIN ONLY] "
+        f"GRS = {intercept:.6f} + ({slope:.6f} * seconds) | "
+        f"TRAIN CCC={train_metrics['ccc']:.4f}, "
+        f"MAE={train_metrics['mae']:.4f} | residual mean={residual_mean:.6f}, "
+        f"std={residual_std:.6f}"
+    )
+    return config["duration_baseline_train_metrics"]
 
 
 def _make_grad_scaler(
@@ -2614,6 +2133,30 @@ def predict_one_video(
     )
 
 
+def _compute_residual_experiment_metrics(table: pd.DataFrame) -> Dict[str, float]:
+    """Compare reconstructed GRS directly with its duration-only baseline."""
+    metrics = compute_metrics(table["target"], table["prediction"])
+    duration_metrics = compute_metrics(
+        table["target"], table["duration_only_prediction"]
+    )
+    residual_metrics = compute_metrics(
+        table["target_visual_residual"], table["predicted_visual_residual"]
+    )
+    metrics.update(
+        {f"duration_only_{key}": value for key, value in duration_metrics.items()}
+    )
+    metrics.update(
+        {f"residual_{key}": value for key, value in residual_metrics.items()}
+    )
+    metrics["ccc_gain_over_duration"] = (
+        float(metrics["ccc"]) - float(duration_metrics["ccc"])
+    )
+    metrics["mae_improvement_over_duration"] = (
+        float(duration_metrics["mae"]) - float(metrics["mae"])
+    )
+    return metrics
+
+
 def _run_loader(
     model: X3DStage4MultiRefRegressor,
     loader: DataLoader,
@@ -2719,30 +2262,29 @@ def _run_loader(
             else:
                 loss = float("nan")
 
-        pred_raw = pred_norm * score_std + score_mean
-        per_ref_raw = [value * score_std + score_mean for value in per_ref_norm]
-        raw_target = float(batch["raw_target"].item())
+        predicted_residual = pred_norm * score_std + score_mean
+        per_ref_residuals = [
+            value * score_std + score_mean for value in per_ref_norm
+        ]
+        duration_prediction = float(
+            batch["duration_baseline_prediction"].item()
+        )
+        pred_raw = duration_prediction + predicted_residual
+        per_ref_final_predictions = [
+            duration_prediction + value for value in per_ref_residuals
+        ]
+        raw_target = float(batch["actual_score"].item())
+        residual_target = float(batch["raw_target"].item())
         row = {
             "recording_id": batch["recording_id"],
             "split": batch["split"],
             "target": raw_target,
             "prediction": pred_raw,
-            "normalized_prediction": pred_norm,
-            "error_name": str(config.get("error_name", "")),
-            "error_target": (
-                float(error_target.reshape(-1)[0].item())
-                if error_target is not None
-                else float("nan")
-            ),
-            "error_probability": float(
-                branch_details.get("error_probability", float("nan"))
-            ),
-            "error_prediction": int(
-                float(branch_details.get("error_probability", float("nan")))
-                >= float(config.get("error_threshold", 0.5))
-            ) if np.isfinite(
-                float(branch_details.get("error_probability", float("nan")))
-            ) else -1,
+            "duration_only_prediction": duration_prediction,
+            "target_visual_residual": residual_target,
+            "predicted_visual_residual": predicted_residual,
+            "normalized_residual_target": float(target.reshape(-1)[0].item()),
+            "normalized_residual_prediction": pred_norm,
             "num_clips": int(batch["num_clips"]),
             "total_sequential_clips": int(
                 batch.get("total_sequential_clips", batch["num_clips"])
@@ -2772,13 +2314,29 @@ def _run_loader(
         }
         absolute_norm = float(branch_details.get("absolute_prediction_norm", float("nan")))
         exemplar_norm = float(branch_details.get("exemplar_prediction_norm", float("nan")))
-        row["normalized_absolute_prediction"] = absolute_norm
-        row["normalized_exemplar_prediction"] = exemplar_norm
-        row["absolute_prediction"] = (
-            absolute_norm * score_std + score_mean if np.isfinite(absolute_norm) else float("nan")
+        row["normalized_absolute_residual_prediction"] = absolute_norm
+        row["normalized_exemplar_residual_prediction"] = exemplar_norm
+        absolute_residual = (
+            absolute_norm * score_std + score_mean
+            if np.isfinite(absolute_norm)
+            else float("nan")
         )
-        row["exemplar_prediction"] = (
-            exemplar_norm * score_std + score_mean if np.isfinite(exemplar_norm) else float("nan")
+        exemplar_residual = (
+            exemplar_norm * score_std + score_mean
+            if np.isfinite(exemplar_norm)
+            else float("nan")
+        )
+        row["absolute_residual_prediction"] = absolute_residual
+        row["exemplar_residual_prediction"] = exemplar_residual
+        row["absolute_final_prediction"] = (
+            duration_prediction + absolute_residual
+            if np.isfinite(absolute_residual)
+            else float("nan")
+        )
+        row["exemplar_final_prediction"] = (
+            duration_prediction + exemplar_residual
+            if np.isfinite(exemplar_residual)
+            else float("nan")
         )
         row["fusion_weight_absolute"] = float(
             branch_details.get("fusion_weight_absolute", float("nan"))
@@ -2786,34 +2344,43 @@ def _run_loader(
         row["fusion_weight_exemplar"] = float(
             branch_details.get("fusion_weight_exemplar", float("nan"))
         )
-        for key in (
-            "error_logit",
-            "absolute_error_logit",
-            "absolute_error_probability",
-            "exemplar_error_logit",
-            "exemplar_error_probability",
-            "error_fusion_weight_absolute",
-            "error_fusion_weight_exemplar",
-        ):
-            row[key] = float(branch_details.get(key, float("nan")))
-        for index, (reference_id, reference_raw, pair_prediction, weight) in enumerate(
+        for index, (
+            reference_id,
+            reference_residual,
+            reference_actual_score,
+            reference_duration_prediction,
+            pair_residual_prediction,
+            pair_final_prediction,
+            weight,
+        ) in enumerate(
             zip(
                 reference_bank["ids"],
                 reference_bank["scores_raw"],
-                per_ref_raw,
+                reference_bank["actual_scores"],
+                reference_bank["duration_predictions"],
+                per_ref_residuals,
+                per_ref_final_predictions,
                 ref_weights,
             ),
             1,
         ):
             row[f"reference_{index}_id"] = reference_id
-            row[f"reference_{index}_score"] = float(reference_raw)
-            row[f"reference_{index}_prediction"] = float(pair_prediction)
+            row[f"reference_{index}_actual_score"] = float(
+                reference_actual_score
+            )
+            row[f"reference_{index}_duration_prediction"] = float(
+                reference_duration_prediction
+            )
+            row[f"reference_{index}_visual_residual"] = float(
+                reference_residual
+            )
+            row[f"reference_{index}_pair_residual_prediction"] = float(
+                pair_residual_prediction
+            )
+            row[f"reference_{index}_pair_final_prediction"] = float(
+                pair_final_prediction
+            )
             row[f"reference_{index}_weight"] = float(weight)
-            reference_errors = reference_bank.get("error_targets")
-            if reference_errors is not None:
-                row[f"reference_{index}_error"] = float(
-                    reference_errors[index - 1].detach().cpu().item()
-                )
         rows.append(row)
         losses.append(loss)
         _watchdog_touch(force=True)
@@ -2821,14 +2388,7 @@ def _run_loader(
     if not rows:
         raise RuntimeError("DataLoader produced no samples.")
     table = pd.DataFrame(rows)
-    metrics = compute_metrics(table["target"], table["prediction"])
-    metrics.update(
-        compute_error_metrics(
-            table["error_target"],
-            table["error_probability"],
-            threshold=float(config.get("error_threshold", 0.5)),
-        )
-    )
+    metrics = _compute_residual_experiment_metrics(table)
     return float(np.nanmean(losses)), metrics, table
 
 
@@ -2873,6 +2433,17 @@ def _checkpoint_payload(
         "optimizer_state": optimizer.state_dict(),
         "score_mean": float(score_mean),
         "score_std": float(score_std),
+        "normalization_target": "visual_residual",
+        "residual_mean": float(score_mean),
+        "residual_std": float(score_std),
+        "duration_baseline": {
+            "type": config.get("duration_baseline_type"),
+            "fit_split": config.get("duration_baseline_fit_split"),
+            "intercept": config.get("duration_baseline_intercept"),
+            "slope_per_second": config.get(
+                "duration_baseline_slope_per_second"
+            ),
+        },
         "raw_val_metrics": raw_val_metrics,
         "tracked_val_ccc": tracked_ccc,
         "best_smoothed_ccc": float(best_smoothed_ccc),
@@ -2927,13 +2498,10 @@ def _reuse_checkpoint_config(config: dict, checkpoint: dict) -> dict:
         "variable_duration_control",
         "duration_controlled_fixed_k",
         "duration_controlled_k_source",
-        "duration_controlled_k_source_fps",
         "duration_controlled_k_source_value_frames",
         "duration_controlled_k_source_recording_ids",
         "duration_controlled_frames_per_clip",
         "duration_controlled_candidate_stride_frames",
-        "duration_controlled_resampled_frames_per_video",
-        "duration_controlled_cache_strategy",
         "augmentation_random_crop",
         "augmentation_backend",
         "augmentation_probability",
@@ -2971,6 +2539,15 @@ def _reuse_checkpoint_config(config: dict, checkpoint: dict) -> dict:
         "duration_embedding_dim",
         "duration_mean_train",
         "duration_std_train",
+        "duration_baseline_type",
+        "duration_baseline_fit_split",
+        "duration_baseline_fitted",
+        "duration_baseline_intercept",
+        "duration_baseline_slope_per_second",
+        "residual_mean_train",
+        "residual_std_train",
+        "residual_target_definition",
+        "final_prediction_definition",
         "prediction_mode",
         "absolute_pooling_mode",
         "absolute_pooling_attention_hidden_dim",
@@ -3003,6 +2580,10 @@ def _reuse_checkpoint_config(config: dict, checkpoint: dict) -> dict:
         "error_consistency_loss_weight",
         "error_threshold",
         "selection_metric",
+        "ccc_smoothing_factor",
+        "selection_min_delta",
+        "require_train_improvement",
+        "train_tolerance",
     )
     changed: List[str] = []
     for key in critical:
@@ -3019,10 +2600,11 @@ def _reuse_checkpoint_config(config: dict, checkpoint: dict) -> dict:
 
 def _format_metrics(prefix: str, loss: float, metrics: Dict[str, float]) -> str:
     return (
-        f"{prefix} loss {loss:.4f} | CCC {metrics['ccc']:.3f} | "
-        f"rho {metrics['spearman']:.3f} | MAE {metrics['mae']:.4f} | "
-        f"error Acc {metrics.get('error_accuracy', float('nan')):.3f} | "
-        f"error BAcc {metrics.get('error_balanced_accuracy', float('nan')):.3f}"
+        f"{prefix} residual-loss {loss:.4f} | final CCC {metrics['ccc']:.3f} "
+        f"(duration {metrics['duration_only_ccc']:.3f}, "
+        f"gain {metrics['ccc_gain_over_duration']:+.3f}) | final MAE "
+        f"{metrics['mae']:.4f} (duration {metrics['duration_only_mae']:.4f}, "
+        f"improvement {metrics['mae_improvement_over_duration']:+.4f})"
     )
 
 
@@ -3098,7 +2680,45 @@ def _evaluate_dataset_with_retries(
 # -----------------------------------------------------------------------------
 # Main training entry point
 # -----------------------------------------------------------------------------
-
+def _verify_dataset_mechanics(dataset, split_name="Train"):
+    print("\n" + "="*50)
+    print(f"🔍 DATASET SANITY CHECK: {split_name} 🔍")
+    print("="*50)
+    
+    # Fetch the very first video in the dataset
+    sample = dataset[0]
+    
+    print(f"Recording ID: {sample['recording_id']}")
+    
+    # 1. Verify Tensor Shapes and Types
+    clips = sample["clips"]
+    print(f"Clips shape: {tuple(clips.shape)}")
+    print(f"Clips dtype: {clips.dtype}")
+    
+    # 2. Verify Residual Math
+    actual_score = sample["actual_score"].item()
+    dur_prediction = sample["duration_baseline_prediction"].item()
+    raw_target = sample["raw_target"].item() # This should be the residual
+    
+    expected_residual = actual_score - dur_prediction
+    
+    print(f"\n--- Residual Math Verification ---")
+    print(f"Actual GRS Score:         {actual_score:.6f}")
+    print(f"Duration Prediction:    - {dur_prediction:.6f}")
+    print(f"----------------------------------------")
+    print(f"Calculated Residual:      {expected_residual:.6f}")
+    print(f"Dataset raw_target:       {raw_target:.6f}")
+    
+    if abs(expected_residual - raw_target) < 1e-5:
+        print("✅ Residual math matches perfectly.")
+    else:
+        print("❌ Residual math MISMATCH!")
+        
+    print(f"\nNormalized Target:        {sample['target'].item():.6f}")
+    print(f"Duration Seconds:         {sample['duration_seconds'].item():.2f}")
+    print(f"Duration Norm:            {sample['duration_norm'].item():.6f}")
+    print(f"Total Candidate Clips:    {sample.get('total_candidate_clips', 'N/A')}")
+    print("="*50 + "\n")
 
 def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
     config = copy.deepcopy(config)
@@ -3113,7 +2733,7 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         "reference": "exemplar_only",
     }
     prediction_mode = str(
-        config.get("prediction_mode", "absolute_only")
+        config.get("prediction_mode", "exemplar_only")
     ).strip().lower()
     prediction_mode = head_aliases.get(prediction_mode, prediction_mode)
     if prediction_mode not in {"absolute_only", "exemplar_only"}:
@@ -3123,6 +2743,17 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         )
     config["prediction_mode"] = prediction_mode
     config["error_prediction_mode"] = prediction_mode
+    config["objective_mode"] = "regression_only"
+    config["enable_error_prediction"] = False
+    config["selection_metric"] = "ccc"
+    config["error_pooling_mode"] = "mean"
+    config["error_name"] = "disabled"
+    # Choose the checkpoint by the directly observed reconstructed-GRS
+    # validation CCC.  Smoothing and a train-improvement gate would make the
+    # duration-only comparison harder to interpret.
+    config.setdefault("ccc_smoothing_factor", 0.0)
+    config.setdefault("selection_min_delta", 0.0)
+    config.setdefault("require_train_improvement", False)
     config["consistency_loss_weight"] = 0.0
     config["error_consistency_loss_weight"] = 0.0
     config["absolute_aux_loss_weight"] = 0.0
@@ -3166,143 +2797,55 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
     if not train_records_all or not val_records or not test_records:
         raise RuntimeError("Official LASANA train/val/test split is incomplete.")
 
-    error_labels, error_name = load_lasana_error_labels(
-        root,
-        task,
-        annotation_dir=config.get("annotation_dir"),
+    objective_mode = "regression_only"
+    selection_metric = "ccc"
+    error_name = "disabled"
+    configured_error_pooling = "mean"
+    actual_score_mean_train = float(
+        np.mean([r.score for r in train_records_all])
     )
-    missing_error_labels = [
-        record.recording_id
-        for record in records
-        if record.recording_id not in error_labels
-    ]
-    if missing_error_labels:
-        raise KeyError(
-            f"Missing error labels for {len(missing_error_labels)} discovered "
-            f"recordings. First: {missing_error_labels[:10]}"
-        )
-    config["error_labels_by_id"] = error_labels
-    config["error_name"] = error_name
-    configured_error_pooling = str(
-        config.get("error_pooling_mode", "baseline")
-    ).strip().lower()
-    if configured_error_pooling in {"baseline", "paper", "auto"}:
-        configured_error_pooling = LASANA_BASELINE_ERROR_POOLING[task]
-    if configured_error_pooling not in {"mean", "max"}:
-        raise ValueError(
-            "error_pooling_mode must be 'baseline', 'mean', or 'max'."
-        )
-    config["error_pooling_mode"] = configured_error_pooling
-
-    objective_mode = str(config.get("objective_mode", "joint")).strip().lower()
-    if objective_mode not in {"joint", "regression_only", "error_only"}:
-        raise ValueError(
-            "objective_mode must be 'joint', 'regression_only', or 'error_only'."
-        )
-    config["objective_mode"] = objective_mode
-    if objective_mode != "regression_only":
-        config["enable_error_prediction"] = True
-    elif "enable_error_prediction" not in config:
-        config["enable_error_prediction"] = False
-
-    training_error_values = np.asarray(
-        [error_labels[record.recording_id] for record in train_records_all],
-        dtype=np.float64,
-    )
-    requested_pos_weight = config.get("error_pos_weight", 1.0)
-    if isinstance(requested_pos_weight, str):
-        if requested_pos_weight.strip().lower() != "auto":
-            raise ValueError("error_pos_weight must be numeric or 'auto'.")
-        positives = int(np.sum(training_error_values == 1.0))
-        negatives = int(np.sum(training_error_values == 0.0))
-        if positives == 0:
-            raise RuntimeError("Training split contains no positive error examples.")
-        config["error_pos_weight"] = float(negatives / positives)
-    else:
-        config["error_pos_weight"] = float(requested_pos_weight)
-
-    selection_metric = str(
-        config.get(
-            "selection_metric",
-            "error_accuracy" if objective_mode == "error_only" else "ccc",
-        )
-    ).strip().lower()
-    selection_aliases = {
-        "accuracy": "error_accuracy",
-        "balanced_accuracy": "error_balanced_accuracy",
-        "bacc": "error_balanced_accuracy",
-    }
-    selection_metric = selection_aliases.get(selection_metric, selection_metric)
-    if selection_metric not in {"ccc", "error_accuracy", "error_balanced_accuracy"}:
-        raise ValueError(
-            "selection_metric must be 'ccc', 'error_accuracy', or "
-            "'error_balanced_accuracy'."
-        )
-    if (
-        selection_metric.startswith("error_")
-        and not bool(config.get("enable_error_prediction", True))
-    ):
-        raise ValueError(
-            "An error-based selection_metric requires enable_error_prediction=True."
-        )
-    config["selection_metric"] = selection_metric
-
-    score_mean = float(np.mean([r.score for r in train_records_all]))
-    score_std = max(
+    actual_score_std_train = max(
         float(np.std([r.score for r in train_records_all], ddof=0)), 1e-8
     )
 
-    # K must be known before the fixed-size frame pools are cached. Its source
-    # remains the official-TRAIN median evaluated on the 2.5-Hz reference grid.
-    _configure_variable_duration_control(
-        train_records_all,
-        val_records,
-        test_records,
-        config,
-    )
-
-    preset = str(config.get("preset_name", "native_100pct"))
     num_references = max(1, int(config.get("num_references", 3)))
     attention_dim = int(config.get("attention_dim", 128))
     attention_heads = int(config.get("attention_heads", 4))
     aggregation = str(config.get("reference_aggregation", "gated")).lower()
-    prediction_mode = str(config.get("prediction_mode", "absolute_only")).lower()
-    fusion_mode = str(config.get("fusion_mode", "gated")).lower()
-    consistency_weight = float(config.get("consistency_loss_weight", 0.0))
-    error_fusion_mode = str(config.get("error_fusion_mode", fusion_mode)).lower()
-    duration_route = (
-        "both" if bool(
-            config.get(
-                "duration_control",
-                config.get("duration", config.get("use_duration_control", False)),
-            )
-        ) else "off"
-    )
+    prediction_mode = str(config.get("prediction_mode", "exemplar_only")).lower()
+    duration_route = "baseline_plus_visual_residual"
     x3d_variant = str(config["x3d_variant"])
     frames_per_clip = int(config["frames_per_clip"])
-    fixed_k = int(config["duration_controlled_fixed_k"])
-    k_source_fps = float(config["duration_controlled_k_source_fps"])
-    k_source_fps_tag = f"{k_source_fps:g}".replace(".", "p")
-    resampled_frames = int(
-        config["duration_controlled_resampled_frames_per_video"]
+    sample_fps = float(config["sample_fps"])
+    fps_tag = f"{sample_fps:g}".replace(".", "p")
+    requested_k = int(config.get("duration_controlled_fixed_k", 0) or 0)
+    k_tag = f"K{requested_k}" if requested_k > 0 else "KMED"
+    task_tag = {
+        "PegTransfer": "PEG",
+        "CircleCutting": "CUT",
+        "BalloonResection": "BAL",
+        "SutureAndKnot": "SUT",
+    }.get(task, task[:3].upper())
+    head_tag = "EX" if prediction_mode == "exemplar_only" else "ABS"
+    backbone_tag = "XS" if x3d_variant == "x3d_xs" else "M"
+    default_method_name = (
+        f"VRES_{task_tag}_{head_tag}_{backbone_tag}_{k_tag}_"
+        f"F{frames_per_clip}_{fps_tag}FPS_S{seed}"
     )
-    sampling_name = (
-        f"FULLSPAN_RESAMPLED_K{fixed_k}_F{frames_per_clip}_"
-        f"N{resampled_frames}_KSRCFPS{k_source_fps_tag}"
-    )
-    method_name = (
-        f"{x3d_variant.upper()}_Stage4_VariableDurationControl_LASANA_"
-        f"{task}_{preset}_"
-        f"R{num_references}_REF{config.get('reference_selection', 'top')}_"
-        # f"A{attention_dim}_H{attention_heads}_AGG{aggregation}_"
-        # f"P2048_PRED{prediction_mode}_NOFUSION_"
-        # f"DUR{duration_route}_OBJ{objective_mode}_ERR{error_name}_"
-        # f"EPOOL{configured_error_pooling}_"
-        f"{sampling_name}_seed{seed}"
-    )
+    method_name = str(
+        config.get("method_name", default_method_name)
+    ).strip()
+    if not method_name or any(
+        not (character.isalnum() or character in {"_", "-", "."})
+        for character in method_name
+    ):
+        raise ValueError(
+            "method_name may contain only letters, numbers, '_', '-', and '.'."
+        )
+    config["resolved_method_name"] = method_name
     output_root = Path(
         config.get("output_root")
-        or (Path(root) / "Results_X3D_Stage4_Variable_Duration_Control")
+        or (Path(root) / "Results_Duration_Visual_Residual")
     )
     output_dir = output_root / method_name
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3333,6 +2876,26 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
             )
             config = _reuse_checkpoint_config(config, metadata_checkpoint)
             _configure_x3d_sampling(config)
+
+    residual_invariants = {
+        "objective_mode": "regression_only",
+        "enable_error_prediction": False,
+        "selection_metric": "ccc",
+        "duration_control": False,
+        "duration": False,
+        "use_duration_control": False,
+    }
+    incompatible = {
+        key: config.get(key)
+        for key, expected in residual_invariants.items()
+        if config.get(key) != expected
+    }
+    if incompatible:
+        raise RuntimeError(
+            "The selected checkpoint is not a duration-plus-visual-residual "
+            f"checkpoint; incompatible settings: {incompatible}. Use a new "
+            "output directory with run_mode='restart'."
+        )
 
     saved_reference_ids = None
     if metadata_checkpoint is not None:
@@ -3378,55 +2941,29 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         f"{float(config.get('augmentation_probability', 0.9)):.2f}"
     )
     print(
-        "Duration input: "
-        + (
-            "training-standardized target duration in the absolute branch and "
-            "target-minus-reference duration embedding in the exemplar branch"
-            if duration_route == "both"
-            else "disabled"
-        )
-    )
-    split_error_summary = {}
-    for split_name, split_records in (
-        ("train", train_records_all),
-        ("val", val_records),
-        ("test", test_records),
-    ):
-        positives = int(
-            sum(error_labels[record.recording_id] for record in split_records)
-        )
-        split_error_summary[split_name] = (
-            positives, len(split_records) - positives
-        )
-    print(
-        f"Error target: {error_name} | pooling={configured_error_pooling} | "
-        f"objective={objective_mode} | selection={selection_metric} | "
-        "duration excluded from error heads"
+        "Target: visual residual after a frozen TRAIN-only duration OLS "
+        "baseline; duration is not input to X3D; error prediction is disabled."
     )
     print(
-        "Error positives/negatives: "
-        + " | ".join(
-            f"{name}={counts[0]}/{counts[1]}"
-            for name, counts in split_error_summary.items()
-        )
-    )
-    print(
-        f"Device: {device} | score normalization TRAIN only: "
-        f"mean={score_mean:.4f}, std={score_std:.4f}"
+        f"Device: {device} | actual TRAIN GRS mean="
+        f"{actual_score_mean_train:.4f}, std={actual_score_std_train:.4f}"
     )
 
     _watchdog_touch(force=True)
     frame_dirs = _cache_lasana_frame_grids_with_heartbeat(records, config)
     _watchdog_touch(force=True)
+    _configure_variable_duration_control(
+        train_records_all,
+        val_records,
+        test_records,
+        frame_dirs,
+        config,
+    )
     print(
-        "Sampling: uniform native-source frame resampling | "
-        f"cached frames/video="
-        f"{config['duration_controlled_resampled_frames_per_video']} | "
+        f"Sampling: cached grid={config['sample_fps']:g} Hz | "
         f"frames/clip={config['frames_per_clip']} | "
         f"fixed K={config['duration_controlled_fixed_k']} | "
-        f"K source={config['duration_controlled_k_source_fps']:g} Hz "
-        "official-TRAIN median | training targets=random full-span strata | "
-        "references/validation/test=deterministic full-span strata"
+        "all splits/references=full-span stratified clips"
     )
 
     # Normalize duration using official TRAIN recordings only.
@@ -3437,6 +2974,19 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
     config["duration_std_train"] = max(
         float(np.std(train_duration_values, ddof=0)),
         1e-8,
+    )
+    _fit_train_only_duration_baseline(
+        train_records_all,
+        frame_dirs,
+        config,
+    )
+    # Existing training/evaluation helpers operate in normalized target space.
+    # For this experiment that target space is the TRAIN visual residual.
+    score_mean = float(config["residual_mean_train"])
+    score_std = float(config["residual_std_train"])
+    print(
+        f"Residual normalization (TRAIN only): mean={score_mean:.6f}, "
+        f"std={score_std:.6f}"
     )
     dataset_cls = LasanaX3DVideoDatasetWithDuration
 
@@ -3495,7 +3045,7 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         frame_dirs,
         score_mean,
         score_std,
-        train=True,
+        train=True,  # Paper 2.7.1: training references are augmented.
         config=config,
         sampling_policy="deterministic_stratified",
         schedule_namespace="train-references",
@@ -3510,6 +3060,8 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         sampling_policy="deterministic_stratified",
         schedule_namespace="eval-references",
     )
+
+    _verify_dataset_mechanics(train_dataset, split_name="Train")
 
     model = X3DStage4MultiRefRegressor(config).to(device)
     parameters = count_parameters(model)
@@ -3698,7 +3250,7 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
                 f"[START FROM BEST] Loaded epoch {best_epoch}; "
                 f"continuing at epoch {start_epoch}."
             )
-
+    
     if not training_complete:
         initial_payload = _checkpoint_payload(
             epoch=start_epoch - 1,
@@ -4118,13 +3670,12 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         final_tables.append(table)
         final_metrics[split_name] = {"loss": split_loss, **split_metrics}
         print(
-            f"{split_name:>5}: MAE={split_metrics['mae']:.4f} | "
-            f"Spearman={split_metrics['spearman']:.4f} | "
-            f"Pearson={split_metrics['pearson']:.4f} | "
-            f"CCC={split_metrics['ccc']:.4f} | "
-            f"Error accuracy={split_metrics['error_accuracy']:.4f} | "
-            f"Error balanced accuracy="
-            f"{split_metrics['error_balanced_accuracy']:.4f}"
+            f"{split_name:>5}: final CCC={split_metrics['ccc']:.4f} vs "
+            f"duration-only {split_metrics['duration_only_ccc']:.4f} "
+            f"(gain {split_metrics['ccc_gain_over_duration']:+.4f}) | "
+            f"final MAE={split_metrics['mae']:.4f} vs duration-only "
+            f"{split_metrics['duration_only_mae']:.4f} (improvement "
+            f"{split_metrics['mae_improvement_over_duration']:+.4f})"
         )
 
     predictions = pd.concat(final_tables, ignore_index=True)
@@ -4132,12 +3683,11 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
     reference_table = pd.DataFrame(
         {
             "reference_id": final_reference_bank["ids"],
-            "reference_score": final_reference_bank["scores_raw"],
-            "reference_error": (
-                final_reference_bank["error_targets"].detach().cpu().tolist()
-                if final_reference_bank.get("error_targets") is not None
-                else [float("nan")] * len(final_reference_bank["ids"])
-            ),
+            "reference_actual_score": final_reference_bank["actual_scores"],
+            "reference_duration_prediction": final_reference_bank[
+                "duration_predictions"
+            ],
+            "reference_visual_residual": final_reference_bank["scores_raw"],
             "reference_num_clips": final_reference_bank["clip_counts"],
         }
     )
@@ -4155,19 +3705,29 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
         "tracked_validation_metric": float(
             best_checkpoint.get("tracked_val_ccc", float("nan"))
         ),
-        "score_mean_train": score_mean,
-        "score_std_train": score_std,
+        "actual_score_mean_train": actual_score_mean_train,
+        "actual_score_std_train": actual_score_std_train,
+        "residual_mean_train": score_mean,
+        "residual_std_train": score_std,
+        "duration_baseline": {
+            "type": config["duration_baseline_type"],
+            "fit_split": config["duration_baseline_fit_split"],
+            "intercept": config["duration_baseline_intercept"],
+            "slope_per_second": config[
+                "duration_baseline_slope_per_second"
+            ],
+            "train_metrics": config["duration_baseline_train_metrics"],
+        },
         "parameters": parameters,
         "metrics": final_metrics,
         "config": config_for_output,
         "reference_bank": {
             "ids": final_reference_bank["ids"],
-            "scores": final_reference_bank["scores_raw"],
-            "errors": (
-                final_reference_bank["error_targets"].detach().cpu().tolist()
-                if final_reference_bank.get("error_targets") is not None
-                else None
-            ),
+            "actual_scores": final_reference_bank["actual_scores"],
+            "duration_predictions": final_reference_bank[
+                "duration_predictions"
+            ],
+            "visual_residuals": final_reference_bank["scores_raw"],
             "clip_counts": final_reference_bank["clip_counts"],
             "selection": config.get("reference_selection", "top"),
             "train_only": True,
@@ -4181,35 +3741,19 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
             "absolute_aux_loss_weight": float(config.get("absolute_aux_loss_weight", 0.0)),
             "exemplar_aux_loss_weight": float(config.get("exemplar_aux_loss_weight", 0.0)),
             "tcn_used": False,
-            "duration_used": bool(
-                config.get(
-                    "duration_control",
-                    config.get(
-                        "duration",
-                        config.get("use_duration_control", False),
-                    ),
-                )
-            ),
+            "neural_target": "visual_residual",
+            "duration_used_by_neural_network": False,
+            "duration_used_by_frozen_baseline": True,
             "duration_route": duration_route,
             "objective_mode": objective_mode,
-            "error_name": error_name,
-            "error_pooling_mode": configured_error_pooling,
-            "error_prediction_mode": config.get(
-                "error_prediction_mode", config.get("prediction_mode", "absolute_only")
-            ),
-            "error_reference_aggregation": config.get(
-                "error_reference_aggregation",
-                config.get("reference_aggregation", "gated"),
-            ),
-            "error_fusion_used": False,
-            "duration_used_by_error_heads": False,
+            "error_prediction_enabled": False,
         },
         "sampling": {
             "duration_controlled": True,
-            "mode": "fixed_count_source_frame_resampling_full_span_stratified",
+            "mode": "variable_full_span_stratified",
+            "sample_fps": config.get("sample_fps"),
             "fixed_k": config.get("duration_controlled_fixed_k"),
             "k_source": config.get("duration_controlled_k_source"),
-            "k_source_fps": config.get("duration_controlled_k_source_fps"),
             "k_source_value_frames": config.get(
                 "duration_controlled_k_source_value_frames"
             ),
@@ -4222,23 +3766,15 @@ def _train_lasana_x3d_multiref_attention_impl(config: dict) -> str:
             "candidate_stride_frames": config.get(
                 "duration_controlled_candidate_stride_frames"
             ),
-            "resampled_frames_per_video": config.get(
-                "duration_controlled_resampled_frames_per_video"
-            ),
-            "cache_strategy": config.get(
-                "duration_controlled_cache_strategy"
-            ),
-            "training_selection": (
-                "random start within each full-resampled-video stratum"
-            ),
+            "training_selection": "random start within each full-video stratum",
             "checkpoint_validation_selection": (
-                "deterministic midpoint within each full-resampled-video stratum"
+                "deterministic midpoint within each full-video stratum"
             ),
             "reference_selection": (
-                "deterministic midpoint within each full-resampled-video stratum"
+                "deterministic midpoint within each full-video stratum"
             ),
             "final_evaluation_selection": (
-                "deterministic midpoint within each full-resampled-video stratum"
+                "deterministic midpoint within each full-video stratum"
             ),
             "insufficient_videos": config.get(
                 "duration_controlled_insufficient_videos", {}
@@ -4361,7 +3897,8 @@ def train_lasana_x3d_multiref_attention(config: dict) -> str:
             command = [
                 sys.executable,
                 "-u",
-                str(Path(__file__).resolve()),
+                "-m",
+                __name__,
                 "--watchdog-child",
                 str(config_path),
                 str(result_path),
@@ -4372,8 +3909,20 @@ def train_lasana_x3d_multiref_attention(config: dict) -> str:
                 f"{max_restarts + 1}; stall timeout={stall_seconds:.0f}s.",
                 flush=True,
             )
+            # The child runs this module with ``-m``; make sure the package
+            # root (src/) is importable even without an editable install.
+            child_env = dict(os.environ)
+            child_env["PYTHONPATH"] = os.pathsep.join(
+                part
+                for part in (
+                    str(Path(__file__).resolve().parents[2]),
+                    os.environ.get("PYTHONPATH", ""),
+                )
+                if part
+            )
             process = subprocess.Popen(
                 command,
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -4465,168 +4014,9 @@ def train_lasana_x3d_multiref_attention(config: dict) -> str:
 
     raise RuntimeError("Training watchdog ended unexpectedly.")
 
-def _probe_source_video(record: LasanaRecord) -> dict:
-    """Return exact video timing by exhaustively counting valid frames."""
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-    
-    try:
-        source_fps = float(capture.get(cv2.CAP_PROP_FPS))
-        
-        # Slow but 100% accurate: count frames by grabbing until physical EOF
-        true_frame_count = 0
-        while True:
-            grabbed = capture.grab()
-            if not grabbed:
-                break
-            true_frame_count += 1
-            
-    finally:
-        capture.release()
 
-    if not np.isfinite(source_fps) or source_fps <= 0.0:
-        raise RuntimeError(
-            f"Invalid source frame rate for {record.recording_id}: {source_fps}"
-        )
-    if true_frame_count <= 0:
-        raise RuntimeError(
-            f"Video {record.recording_id} contains no readable frames."
-        )
-
-    # Return keys perfectly match the original so _configure_variable_duration_control works without edits
-    return {
-        "source_fps": float(source_fps),
-        "source_total_frames": int(true_frame_count),
-        "duration_seconds": float(true_frame_count / source_fps),
-    }
-
-def _cache_one_fixed_count_frame_pool(
-    record: LasanaRecord,
-    config: dict,
-) -> Path:
-    """Uniformly cache exactly 4K unique native-source frames for one video."""
-    output_dir = _fixed_count_frame_pool_dir(record, config)
-    metadata_path = output_dir / "metadata.json"
-    target_count = int(config["duration_controlled_resampled_frames_per_video"])
-    output_size = int(config.get("frame_cache_size", 224))
-    source_metadata_by_id = config.get(
-        "duration_controlled_source_video_metadata", {}
-    )
-    if record.recording_id not in source_metadata_by_id:
-        raise KeyError(
-            f"Source-video metadata is missing for {record.recording_id}."
-        )
-        
-    source_metadata = source_metadata_by_id[record.recording_id]
-    true_source_frames = int(source_metadata["source_total_frames"])
-    source_fps = float(source_metadata["source_fps"])
-    
-    if true_source_frames < target_count:
-        raise RuntimeError(
-            f"{record.recording_id} contains {true_source_frames} verified frames, "
-            f"fewer than the {target_count} distinct frames required for K="
-            f"{int(config['duration_controlled_fixed_k'])}."
-        )
-
-    reuse = bool(config.get("reuse_frame_grid", True))
-    if reuse and metadata_path.exists():
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            cached_files = list(output_dir.glob("*.jpg"))
-            valid = (
-                metadata.get("video_path") == record.video_path
-                and int(metadata.get("source_total_frames", -1)) == true_source_frames
-                and abs(float(metadata.get("source_fps", -1.0)) - source_fps) < 1e-6
-                and int(metadata.get("resampled_frames", -1)) == target_count
-                and int(metadata.get("output_size", -1)) == output_size
-                and len(cached_files) == target_count
-            )
-            if valid:
-                return output_dir
-        except Exception:
-            pass
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for old_frame in output_dir.glob("*.jpg"):
-        old_frame.unlink()
-
-    # Generate mathematically perfect indices over the verified frame count
-    source_indices = np.rint(
-        np.linspace(
-            0.0,
-            float(true_source_frames - 1),
-            num=target_count,
-        )
-    ).astype(np.int64)
-    
-    if np.unique(source_indices).size != target_count:
-        raise RuntimeError(
-            f"Uniform resampling produced repeated source indices for "
-            f"{record.recording_id}."
-        )
-
-    capture = cv2.VideoCapture(record.video_path)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open video: {record.video_path}")
-        
-    jpeg_quality = int(config.get("frame_jpeg_quality", 90))
-    selected_position = 0
-    current_frame_index = 0
-    
-    try:
-        while selected_position < target_count:
-            wanted_index = int(source_indices[selected_position])
-            
-            # Fast-forward to the wanted index using grab() for speed
-            while current_frame_index < wanted_index:
-                grabbed = capture.grab()
-                if not grabbed:
-                    raise RuntimeError(f"Unexpected EOF searching for verified frame {wanted_index} in {record.recording_id}")
-                current_frame_index += 1
-            
-            # Now at the wanted frame, actually decode it using read()
-            ok, bgr = capture.read()
-            if not ok:
-                raise RuntimeError(f"Failed to decode verified frame {wanted_index} in {record.recording_id}")
-                
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            image = _resize_short_side_center_crop(rgb, output_size)
-            output_path = output_dir / f"{selected_position:06d}.jpg"
-            bgr_output = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-            written = cv2.imwrite(
-                str(output_path),
-                bgr_output,
-                [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality],
-            )
-            if not written:
-                raise RuntimeError(
-                    f"Could not write cached frame: {output_path}"
-                )
-                
-            selected_position += 1
-            current_frame_index += 1 # read() automatically advances the stream by 1
-    finally:
-        capture.release()
-
-    metadata = {
-        "recording_id": record.recording_id,
-        "video_path": record.video_path,
-        "source_fps": source_fps,
-        "source_total_frames": true_source_frames,
-        "duration_seconds": float(source_metadata["duration_seconds"]),
-        "k_source_fps": float(config["duration_controlled_k_source_fps"]),
-        "fixed_k": int(config["duration_controlled_fixed_k"]),
-        "frames_per_clip": int(config["frames_per_clip"]),
-        "resampled_frames": target_count,
-        "output_size": output_size,
-        "source_indices": source_indices.tolist(),
-    }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    return output_dir
-
-# Clear public entry point for this separate sampling experiment.
-train_lasana_x3d_variable_duration_control = (
+# Clear public entry point for the Step 3B residual experiment.
+train_lasana_duration_visual_residual = (
     train_lasana_x3d_multiref_attention
 )
 
@@ -4637,6 +4027,6 @@ if __name__ == "__main__":
             _watchdog_child_main(sys.argv[2], sys.argv[3], sys.argv[4])
         )
     raise SystemExit(
-        "Import train_lasana_x3d_variable_duration_control from this "
+        "Import train_lasana_duration_visual_residual from this "
         "module or use the supplied run script."
     )
