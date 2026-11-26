@@ -695,6 +695,9 @@ def _probe_source_video(record: LasanaRecord) -> dict:
             if not grabbed:
                 break
             true_frame_count += 1
+            # Decoding every video can take longer than the hang-watchdog
+            # timeout; report progress (rate-limited inside _watchdog_touch).
+            _watchdog_touch()
             
     finally:
         capture.release()
