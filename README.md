@@ -23,6 +23,12 @@ agreement actually reflects:
 - **Cost.** 3.35 M parameters, about 98 GFLOPs per three-minute recording, and
   under seven seconds on a CPU for a ten-minute video.
 
+<p align="center">
+  <img src="assets/bland_altman.png" width="780" alt="Bland-Altman plots of Direct and Exemplar-Relative Regression on the four LASANA tasks">
+  <br>
+  <sub>Agreement between predicted and annotated GRS on the test recordings (Bland-Altman): Direct Regression (top) and Exemplar-Relative Regression (bottom), per task.</sub>
+</p>
+
 Until the paper is published, please contact the authors before reusing the
 code or results.
 
