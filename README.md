@@ -21,6 +21,7 @@ rating score (GRS) from full-length left-camera recordings.
 |---|---|---|---|
 | Full-video sampling | `scripts/run_full_video.py` | `mean_fusion` (default), `direct`, `exemplar` | 2.3.1, 2.6.1 |
 | Fixed-count sampling | `scripts/run_fixed_count.py` (or `scripts/run_fixed_count.ps1`) | `direct` (default), `exemplar` | 2.3.2, 2.6.2 |
+| Duration-only baselines (no video) | `scripts/run_duration_only.py` | `--method ols` | 2.6.1 |
 | Duration OLS + visual residual | `scripts/run_duration_residual.py` | `direct` (default), `exemplar` | 2.6.3 |
 
    Run fixed count before the residual experiment: the residual trainer
@@ -65,6 +66,7 @@ pip install -e .
 | `src/lasana_osat/experiments/full_video.py` | Full-video sampling (Section 2.3.1) |
 | `src/lasana_osat/experiments/fixed_count.py` | Fixed-count sampling (Section 2.3.2) |
 | `src/lasana_osat/experiments/duration_residual.py` | Duration OLS + visual residual (Section 2.6.3) |
+| `src/lasana_osat/duration_baselines.py` | Duration-only OLS baseline, no video (Section 2.6.1) |
 | `src/lasana_osat/models.py` | X3D-XS backbone wrapper, projection, attention pooling, cross-attention, gate, loss |
 | `src/lasana_osat/engine.py` | Per-recording training/inference steps and the reference bank |
 | `src/lasana_osat/core.py` | LASANA discovery, frame caching, augmentation, loaders, metrics |
@@ -255,6 +257,30 @@ task, while the real-time interval between sampled frames varies by recording.
   (`2026-11-26-lasana-unified-trainer-v1`) used a wrapper that kept
   PyTorchVideo's 0.5 head dropout during training and must be re-run to match
   this code.
+
+## Duration-only baselines
+
+[scripts/run_duration_only.py](scripts/run_duration_only.py) uses
+`lasana_osat.duration_baselines` (Section 2.6.1). The only input is the
+left-camera recording duration in seconds, read from the video container as
+frame count divided by reported frame rate; no frame cache or GPU is needed.
+Each task's model is fitted on the official training split (all training
+recordings, including the three exemplar references) and evaluated on
+train, validation and test. The fits are deterministic, so there are no seeds.
+
+| Method | Model |
+|---|---|
+| `ols` | `GRS = intercept + slope × duration` (scikit-learn `LinearRegression`); the primary baseline and the model the residual experiment builds on |
+
+```bash
+python scripts/run_duration_only.py --method ols --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/duration_only"
+```
+
+`--tasks` limits the run to some tasks (default: all four). Output:
+`<output-root>/<method>/<task>/predictions.csv` (per-recording duration,
+GRS and prediction), `<output-root>/<method>/<task>/metrics.json` (fitted
+coefficients and train/val/test MAE, Spearman, Pearson, CCC), and
+`<output-root>/<method>/summary.csv` with one row per task.
 
 ## Duration-plus-video residual assessment
 
