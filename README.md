@@ -5,12 +5,20 @@ rating score (GRS) from full-length left-camera recordings.
 
 ## Quick start
 
-1. **Environment.** Use the paper environment (Python 3.12, PyTorch 2.10, CUDA).
-   On the lab machine this is the conda env `torch_n`:
+1. **Environment.** Use the paper environment (Python 3.12, PyTorch 2.10,
+   CUDA 12.6); exact package versions are pinned in `pyproject.toml`. On the
+   lab machine this is the conda env `torch_n`:
    `C:\Users\labuser\.conda\envs\torch_n\python.exe`. The system Python 3.13
-   lacks `fvcore` and cannot load X3D-XS. Install the package with
-   `pip install -e .` from the repository root, or run the launchers directly
-   (they add `src/` to the import path).
+   lacks `fvcore` and cannot load X3D-XS. To build the environment elsewhere:
+
+   ```bash
+   conda env create -f environment.yml
+   conda activate lasana-osat
+   pip install -e .[dev,figures]
+   ```
+
+   The launchers also run from a plain checkout (they add `src/` to the
+   import path).
 2. **Data.** Point `--lasana-root` at the LASANA folder holding `Annotation/`
    and the task folders (layout under [Setup](#setup)). On the lab machine:
    `D:\Ashar\Majep\LASANA`.
@@ -39,6 +47,25 @@ Each run trains for up to 200 epochs (about 3 min per epoch for fixed count
 on an RTX 4000 Ada) with early stopping after 15 validation checks without
 improvement. Run one experiment at a time per GPU. A watchdog restarts the
 training process if it produces no progress for 10 minutes.
+
+## Tests
+
+`tests/` holds fast checks of the rules the paper states, so an edit that
+changes them fails in seconds rather than after a long training run:
+
+| File | Checks |
+|---|---|
+| `test_selection_and_metrics.py` | Smoothed-CCC checkpoint selection (initialization, 0.5 and 0 smoothing, a sequence from a real log); CCC, MAE and Pearson on known inputs |
+| `test_fixed_count_sampling.py` | One clip start per stratum, earlier-midpoint starts for evaluation and references, per-epoch random starts for training, too-short recordings rejected, 2.5-Hz grid frame count, K = ceil(median / 4) |
+| `test_duration_baselines.py` | OLS on an exact line; spline fitted on train and selected on validation, with tie-breaking; and, when the dataset is present, that OLS and spline reproduce the reported test CCCs |
+
+```bash
+python -m pytest
+```
+
+Tests marked `lasana` read the dataset from `D:\Ashar\Majep\LASANA` or the
+`LASANA_ROOT` environment variable and are skipped when it is missing. The
+suite takes about 10 seconds and needs no GPU.
 
 ## Full-video launcher
 

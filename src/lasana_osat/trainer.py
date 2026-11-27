@@ -273,6 +273,17 @@ def _evaluate_dataset_with_retries(
     ) from last_error
 
 
+def smoothed_selection_value(
+    tracked: Optional[float], current: float, smoothing: float
+) -> float:
+    """Section 2.7: the first finite validation value initializes the tracked
+    value; later checks use ``smoothing * tracked + (1 - smoothing) * current``.
+    ``smoothing=0`` selects on the raw value."""
+    if tracked is None:
+        return current
+    return smoothing * tracked + (1.0 - smoothing) * current
+
+
 def _restore_selection_state(checkpoint: dict) -> Tuple[Optional[float], float]:
     tracked = checkpoint.get("tracked_val_ccc")
     if tracked is not None:
@@ -736,10 +747,8 @@ def _train_impl(config: dict) -> str:
                             del eval_reference_bank
                             current = float(val_metrics[selection_metric])
                             if np.isfinite(current):
-                                tracked_ccc = (
-                                    current
-                                    if tracked_ccc is None
-                                    else smoothing * tracked_ccc + (1.0 - smoothing) * current
+                                tracked_ccc = smoothed_selection_value(
+                                    tracked_ccc, current, smoothing
                                 )
                                 if tracked_ccc > best_smoothed_ccc + min_delta:
                                     best_smoothed_ccc = tracked_ccc

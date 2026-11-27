@@ -8,21 +8,28 @@ version = "0.1.0"
 description = "Video-based laparoscopic skill assessment on LASANA (Paper 2 experiments)."
 readme = "README.md"
 requires-python = ">=3.12"
-# Versions used for the paper: Python 3.12.9, PyTorch 2.10.0, scikit-learn 1.8.0.
+# Versions of the paper environment (conda env torch_n, Python 3.12, CUDA 12.6).
+# fvcore and iopath are needed by the PyTorch Hub X3D-XS model.
 dependencies = [
     "torch==2.10.0",
-    "torchvision",
-    "opencv-python",
-    "numpy",
-    "pandas",
-    "scipy",
+    "torchvision==0.25.0",
+    "fvcore==0.1.5.post20221221",
+    "iopath==0.1.10",
+    "opencv-python==4.13.0.92",
+    "numpy==2.4.3",
+    "pandas==3.0.1",
+    "scipy==1.17.1",
     "scikit-learn==1.8.0",
-    "tqdm",
+    "tqdm==4.67.3",
+    "Pillow==11.3.0",
 ]
 
 [project.optional-dependencies]
-figures = ["matplotlib"]
-dev = ["pytest"]
+figures = ["matplotlib==3.10.8"]
+dev = ["pytest==9.0.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
