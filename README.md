@@ -34,11 +34,8 @@ rating score (GRS) from full-length left-camera recordings.
 
    Run fixed count before the residual experiment: the residual trainer
    reads the fixed-count frame cache.
-4. **Results** go to `<output-root>/<preset>/<run name>/` (full video uses the
-   output root directly) as `best_model.pth`, `last_checkpoint.pth`,
-   `training_history.csv`, `predictions_val.csv`, `predictions_test.csv` and
-   `config_and_metrics.json`. Val/test CCC, Spearman ρ and MAE are in
-   `config_and_metrics.json`.
+4. **Results** are saved per run; see [Where results are saved](#where-results-are-saved)
+   and compile them into one Excel workbook with `scripts/compile_results.py`.
 5. **Interrupted run?** Repeat the same command. The default `--run-mode auto`
    resumes from the last checkpoint. `--run-mode evaluate` re-scores the best
    checkpoint; `--run-mode restart` trains from scratch.
@@ -47,6 +44,35 @@ Each run trains for up to 200 epochs (about 3 min per epoch for fixed count
 on an RTX 4000 Ada) with early stopping after 15 validation checks without
 improvement. Run one experiment at a time per GPU. A watchdog restarts the
 training process if it produces no progress for 10 minutes.
+
+## Where results are saved
+
+Each neural run (full video, fixed count, residual) gets its own directory,
+`<output-root>/<preset>/<run name>/` (full video writes directly under the
+output root you pass), named after the configuration, task and seed, e.g.
+`.../FixedCount_UnifiedTrainer/direct/X3D_XS_..._PegTransfer_..._seed139/`:
+
+| File | Contents |
+|---|---|
+| `config_and_metrics.json` | Final **val and test CCC, Spearman ρ, Pearson, MAE** (`metrics.val`, `metrics.test`), selected epoch, full configuration, references, sampling |
+| `predictions_val.csv`, `predictions_test.csv` | Per-recording target and prediction on the released GRS scale |
+| `training_history.csv` | Per-epoch train loss/CCC and, every second epoch, validation CCC and the smoothed (tracked) value |
+| `best_model.pth`, `last_checkpoint.pth` | Selected checkpoint and the resume point |
+
+Duration-only fits write `<output-root>/<method>/<task>/metrics.json` and
+`predictions.csv`, plus `<output-root>/<method>/summary.csv`.
+
+To gather everything into one workbook, pass any number of results roots;
+they are searched recursively:
+
+```bash
+python scripts/compile_results.py "RESULTS_ROOT/FixedCount_UnifiedTrainer" "RESULTS_ROOT/DurationOnly_Unified" --out compiled_results.xlsx
+```
+
+The workbook has three sheets: **Test CCC** (method × task grid of mean test
+CCC), **Summary** (mean and standard deviation over seeds of val/test CCC, ρ,
+Pearson and MAE per method and task) and **Runs** (one row per run with its
+directory). The same grid is printed to the console.
 
 ## Tests
 
@@ -97,8 +123,8 @@ pip install -e .
 | `src/lasana_osat/models.py` | X3D-XS backbone wrapper, projection, attention pooling, cross-attention, gate, loss |
 | `src/lasana_osat/engine.py` | Per-recording training/inference steps and the reference bank |
 | `src/lasana_osat/core.py` | LASANA discovery, frame caching, augmentation, loaders, metrics |
-| `scripts/` | Experiment launchers; `scripts/figures/` holds the figure scripts |
-| `notebooks/` | Exploratory notebooks |
+| `src/lasana_osat/results.py` | Collects finished runs into one table / workbook |
+| `scripts/` | Experiment launchers and `compile_results.py`; `scripts/figures/` holds the figure scripts |
 
 Every experiment uses the same X3D-XS backbone: stem and stages 1–3 frozen,
 stage 4 and the X3D head fine-tuned, with the classifier, head activation, and
@@ -196,7 +222,7 @@ references are augmented at fixed clip starts.
 
 The fixed-count launcher shares one configuration across two presets.
 These examples use the task and seed selections from the saved Balloon
-Resection configurations and the exemplar notebook runs.
+Resection configurations and the earlier exemplar runs.
 
 | Preset | Scoring formulation |
 |---|---|
