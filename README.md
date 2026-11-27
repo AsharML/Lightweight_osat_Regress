@@ -21,7 +21,7 @@ rating score (GRS) from full-length left-camera recordings.
 |---|---|---|---|
 | Full-video sampling | `scripts/run_full_video.py` | `mean_fusion` (default), `direct`, `exemplar` | 2.3.1, 2.6.1 |
 | Fixed-count sampling | `scripts/run_fixed_count.py` (or `scripts/run_fixed_count.ps1`) | `direct` (default), `exemplar` | 2.3.2, 2.6.2 |
-| Duration-only baselines (no video) | `scripts/run_duration_only.py` | `--method ols` | 2.6.1 |
+| Duration-only baselines (no video) | `scripts/run_duration_only.py` | `--method ols`, `--method spline` | 2.6.1 |
 | Duration OLS + visual residual | `scripts/run_duration_residual.py` | `direct` (default), `exemplar` | 2.6.3 |
 
    Run fixed count before the residual experiment: the residual trainer
@@ -66,7 +66,7 @@ pip install -e .
 | `src/lasana_osat/experiments/full_video.py` | Full-video sampling (Section 2.3.1) |
 | `src/lasana_osat/experiments/fixed_count.py` | Fixed-count sampling (Section 2.3.2) |
 | `src/lasana_osat/experiments/duration_residual.py` | Duration OLS + visual residual (Section 2.6.3) |
-| `src/lasana_osat/duration_baselines.py` | Duration-only OLS baseline, no video (Section 2.6.1) |
+| `src/lasana_osat/duration_baselines.py` | Duration-only OLS and spline baselines, no video (Section 2.6.1) |
 | `src/lasana_osat/models.py` | X3D-XS backbone wrapper, projection, attention pooling, cross-attention, gate, loss |
 | `src/lasana_osat/engine.py` | Per-recording training/inference steps and the reference bank |
 | `src/lasana_osat/core.py` | LASANA discovery, frame caching, augmentation, loaders, metrics |
@@ -271,15 +271,18 @@ train, validation and test. The fits are deterministic, so there are no seeds.
 | Method | Model |
 |---|---|
 | `ols` | `GRS = intercept + slope × duration` (scikit-learn `LinearRegression`); the primary baseline and the model the residual experiment builds on |
+| `spline` | Nonlinear sensitivity analysis: cubic spline (3 or 4 knots at training-duration quantiles, linear extrapolation) + ridge (alpha 0.1, 1 or 10). The six candidates are fitted on train; the one with the highest validation CCC is frozen and tested. All four tasks select alpha 0.1, with 3 knots for Balloon Resection and Peg Transfer and 4 for Suture & Knot and Circle Cutting |
 
 ```bash
 python scripts/run_duration_only.py --method ols --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/duration_only"
+python scripts/run_duration_only.py --method spline --lasana-root "LASANA_ROOT" --output-root "RESULTS_ROOT/duration_only"
 ```
 
 `--tasks` limits the run to some tasks (default: all four). Output:
 `<output-root>/<method>/<task>/predictions.csv` (per-recording duration,
 GRS and prediction), `<output-root>/<method>/<task>/metrics.json` (fitted
-coefficients and train/val/test MAE, Spearman, Pearson, CCC), and
+coefficients, train/val/test MAE, Spearman, Pearson, CCC and, for the
+spline, every validation candidate with the selected one marked), and
 `<output-root>/<method>/summary.csv` with one row per task.
 
 ## Duration-plus-video residual assessment

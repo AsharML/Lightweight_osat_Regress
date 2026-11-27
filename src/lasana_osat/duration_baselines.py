@@ -10,6 +10,14 @@ Methods
 ``ols``     ordinary least squares, ``GRS = intercept + slope * duration``.
             Primary baseline; also the model whose residual the visual
             residual experiment (Section 2.6.3) learns.
+``spline``  nonlinear sensitivity analysis: cubic spline basis (3 or 4 knots at
+            TRAIN-duration quantiles, boundary knots included, linear
+            extrapolation, one basis dropped for the intercept) followed by
+            ridge with alpha 0.1, 1 or 10. The six candidates are fitted on
+            TRAIN only; the one with the highest validation CCC is frozen and
+            evaluated (ties keep fewer knots, then smaller alpha). It is never
+            refit on TRAIN + validation, and test labels are not read during
+            selection.
 
 The fits are deterministic, so there are no seeds.
 """
@@ -24,7 +32,9 @@ from typing import Callable, Dict, Sequence, Tuple
 import cv2
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import SplineTransformer
 
 from .core import (
     LasanaRecord,
@@ -34,6 +44,9 @@ from .core import (
 )
 
 SPLITS = ("train", "val", "test")
+
+SPLINE_KNOT_COUNTS = (3, 4)
+SPLINE_ALPHAS = (0.1, 1.0, 10.0)
 
 
 # ---------------------------------------------------------------------------
@@ -78,13 +91,16 @@ def build_duration_table(records: Sequence[LasanaRecord]) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Models: each takes train durations/scores and returns (predict_fn, info)
+# Models: each takes TRAIN and validation durations/scores and returns
+# (predict_fn, info). Only the spline uses validation (for model selection).
 # ---------------------------------------------------------------------------
 
 PredictFn = Callable[[np.ndarray], np.ndarray]
 
 
-def fit_ols(durations: np.ndarray, scores: np.ndarray) -> Tuple[PredictFn, dict]:
+def fit_ols(
+    durations: np.ndarray, scores: np.ndarray, val_durations: np.ndarray, val_scores: np.ndarray
+) -> Tuple[PredictFn, dict]:
     if durations.size < 2:
         raise RuntimeError("At least two TRAIN recordings are needed for OLS.")
     model = LinearRegression().fit(durations.reshape(-1, 1), scores)
@@ -96,8 +112,61 @@ def fit_ols(durations: np.ndarray, scores: np.ndarray) -> Tuple[PredictFn, dict]
     return (lambda x: model.predict(np.asarray(x, dtype=np.float64).reshape(-1, 1))), info
 
 
-METHODS: Dict[str, Callable[[np.ndarray, np.ndarray], Tuple[PredictFn, dict]]] = {
+def fit_spline(
+    durations: np.ndarray, scores: np.ndarray, val_durations: np.ndarray, val_scores: np.ndarray
+) -> Tuple[PredictFn, dict]:
+    if durations.size < 2 or val_durations.size < 2:
+        raise RuntimeError("At least two TRAIN and two validation recordings are needed.")
+    for name, values in (("TRAIN durations", durations), ("TRAIN GRS", scores),
+                         ("validation durations", val_durations), ("validation GRS", val_scores)):
+        if not np.isfinite(values).all():
+            raise RuntimeError(f"Non-finite values in {name}.")
+    if np.unique(durations).size < max(SPLINE_KNOT_COUNTS):
+        raise RuntimeError("Too few unique TRAIN durations for the requested knots.")
+
+    x_train = durations.reshape(-1, 1)
+    x_val = val_durations.reshape(-1, 1)
+    best_model, best, candidates = None, None, []
+    # Exact ties keep the earlier candidate: fewer knots, then smaller alpha.
+    for n_knots in sorted(SPLINE_KNOT_COUNTS):
+        for alpha in sorted(SPLINE_ALPHAS):
+            model = Pipeline([
+                ("spline", SplineTransformer(
+                    n_knots=int(n_knots), degree=3, knots="quantile",
+                    include_bias=False, extrapolation="linear",
+                )),
+                ("ridge", Ridge(alpha=float(alpha), fit_intercept=True, solver="svd")),
+            ]).fit(x_train, scores)
+            val_metrics = compute_metrics(val_scores, model.predict(x_val))
+            candidate = {"n_knots": int(n_knots), "alpha": float(alpha),
+                         "val_ccc": float(val_metrics["ccc"]), "val_mae": float(val_metrics["mae"])}
+            candidates.append(candidate)
+            if np.isfinite(candidate["val_ccc"]) and (best is None or candidate["val_ccc"] > best["val_ccc"]):
+                best_model, best = model, candidate
+    if best_model is None:
+        raise RuntimeError("No spline candidate produced a finite validation CCC.")
+    for candidate in candidates:
+        candidate["selected"] = candidate is best
+
+    ridge = best_model.named_steps["ridge"]
+    info = {
+        "model": "SplineTransformer (cubic, quantile knots, linear extrapolation, no bias) + Ridge",
+        "selection_metric": "validation_ccc",
+        "selected_n_knots": best["n_knots"],
+        "selected_alpha": best["alpha"],
+        "selected_val_ccc": best["val_ccc"],
+        "refit_train_plus_validation": False,
+        "ridge_coefficients": ridge.coef_.tolist(),
+        "ridge_intercept": float(ridge.intercept_),
+        "spline_knot_vector": best_model.named_steps["spline"].bsplines_[0].t.tolist(),
+        "validation_candidates": candidates,
+    }
+    return (lambda x: best_model.predict(np.asarray(x, dtype=np.float64).reshape(-1, 1))), info
+
+
+METHODS: Dict[str, Callable[..., Tuple[PredictFn, dict]]] = {
     "ols": fit_ols,
+    "spline": fit_spline,
 }
 
 
@@ -119,14 +188,25 @@ def run_task(
     records = discover_lasana_records(str(lasana_root), task, camera=camera, require_all_videos=True)
     table = build_duration_table(records)
 
+    if table["recording_id"].duplicated().any():
+        raise RuntimeError(f"Duplicate recording IDs for {task}.")
+    missing = set(SPLITS) - set(table["split"])
+    if missing:
+        raise RuntimeError(f"{task} is missing official splits: {sorted(missing)}")
     train = table[table["split"].eq("train")]
+    val = table[table["split"].eq("val")]
     predict, model_info = METHODS[method](
         train["duration_seconds"].to_numpy(np.float64),
         train["score"].to_numpy(np.float64),
+        val["duration_seconds"].to_numpy(np.float64),
+        val["score"].to_numpy(np.float64),
     )
     table["prediction"] = predict(table["duration_seconds"].to_numpy(np.float64))
 
     summary = {"method": method, "task": task}
+    if method == "spline":
+        summary["selected_n_knots"] = model_info["selected_n_knots"]
+        summary["selected_alpha"] = model_info["selected_alpha"]
     for split in SPLITS:
         part = table[table["split"].eq(split)]
         summary[f"{split}_n"] = int(len(part))
