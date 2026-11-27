@@ -16,6 +16,9 @@ outputs/
 FrameGridCache*/
 *.pth
 *.pt
+external_repos/
+Table_S*_fvcore.xlsx
+Table_S*_fvcore.csv
 
 # OS / editor
 .DS_Store

@@ -70,7 +70,8 @@ fixed count and residual); `--frame-cache-root` puts them elsewhere.
 | `src/lasana_osat/engine.py` | Per-recording training/inference steps and the reference bank |
 | `src/lasana_osat/core.py` | LASANA discovery, frame caching, augmentation, loaders, metrics |
 | `src/lasana_osat/results.py` | Collects finished runs into one table / workbook |
-| `scripts/` | Launchers, `run_fixed_count.ps1`, `compile_results.py`; `scripts/figures/` holds the figure scripts |
+| `src/lasana_osat/cpu_benchmark.py` | CPU inference timing, memory and GFLOPs of trained models (Supplementary S5) |
+| `scripts/` | Launchers, `run_fixed_count.ps1`, `run_cpu_benchmark.py`, `compile_results.py`; `scripts/figures/` holds the figure scripts, `scripts/supplementary/` the fvcore operation counts (Tables S3, S4) |
 | `tests/` | Fast checks of the paper's rules (see [Tests](#tests)) |
 
 ## Shared model and training
@@ -232,6 +233,45 @@ The workbook has three sheets: **Test CCC** (method × task grid of mean test
 CCC), **Summary** (mean and standard deviation over seeds of val/test CCC, ρ,
 Pearson and MAE per method and task) and **Runs** (one row per run with its
 directory). The grid is also printed to the console.
+
+## Computational cost (Supplementary S3-S5)
+
+All three read trained full-video Mean Fusion checkpoints (`best_model.pth`);
+run folders are found by the current name (`FullVideo_{task}_fused_seed{seed}`)
+or the earlier `ExAQA_..._PREDfused_FUSEmean_seed{seed}` name.
+
+**CPU inference benchmark (S5).** Times direct-from-video inference (decoding,
+clip assembly, X3D-XS, head) on the CPU with the GPU hidden, records peak
+memory, and counts GFLOPs. Run the short settings sweep once per machine, then
+the benchmark:
+
+```bash
+python scripts/run_cpu_benchmark.py --mode sweep --results-root RESULTS_ROOT --seeds 358
+python scripts/run_cpu_benchmark.py --mode benchmark --results-root RESULTS_ROOT --seeds 358
+```
+
+Defaults: all four tasks, threads 1, 8 and 32, five timed trials per recording
+(median reported), and three training recordings per task (shortest, median,
+longest). Each run folder gets `cpu_inference_benchmark_v10/`; the combined
+`cpu_inference_benchmark_v10.xlsx`, `cpu_inference_by_length_v10.xlsx` and
+`S5_cpu_inference_v10.xlsx` (with a Markdown draft of the S5 text) go to
+`RESULTS_ROOT`. `--mode workbook` rebuilds these from saved results. For stable
+timings, plug the machine in, use a high-performance power plan and close other
+heavy programs.
+
+**Operation counts (S3, S4).** fvcore, one multiply-accumulate = one operation.
+Table S3 counts the present model at each task's clip budget K; Table S4
+compares it with released skill-assessment models, cloned at fixed commits into
+`external_repos/` (needs git, internet once, and `pip install -e .[compare]`):
+
+```bash
+python scripts/supplementary/table_s3_fvcore.py --results-root RESULTS_ROOT --seed 358
+python scripts/supplementary/table_s4_fvcore.py --checkpoint RESULTS_ROOT/<Peg Transfer run>/best_model.pth
+```
+
+Both write an `.xlsx` and `.csv` in the current folder (`--output` to change).
+If the CPU benchmark has run, pass its `reference_bank_cpu.pt` to S4 with
+`--reference-bank` (S3 finds it itself) to use the real reference lengths.
 
 ## Tests
 

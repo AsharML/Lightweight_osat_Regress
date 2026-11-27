@@ -23,10 +23,13 @@ dependencies = [
     "tqdm==4.67.3",
     "Pillow==11.3.0",
     "openpyxl==3.1.5",
+    "psutil==7.2.2",
 ]
 
 [project.optional-dependencies]
 figures = ["matplotlib==3.10.8"]
+# Table S4 builds the compared models from their own repositories.
+compare = ["pytorchvideo==0.1.5", "vit-pytorch", "einops", "timm", "pyyaml"]
 dev = ["pytest==9.0.3"]
 
 [tool.setuptools.packages.find]
