@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Video-based laparoscopic skill assessment on LASANA (Paper 2 experiments)."
 readme = "README.md"
 requires-python = ">=3.12"
-# Versions of the paper environment (conda env torch_n, Python 3.12, CUDA 12.6).
+# Versions of the paper environment (Python 3.12, CUDA 12.6).
 # fvcore and iopath are needed by the PyTorch Hub X3D-XS model.
 dependencies = [
     "torch==2.10.0",

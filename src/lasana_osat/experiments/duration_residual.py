@@ -1,77 +1,17 @@
-"""
-Step 3B: duration baseline plus a visual residual for LASANA GRS regression.
+"""Duration OLS plus visual residual (Section 2.6.3).
 
-The experiment answers one narrow question: does video explain GRS variation
-that a duration-only model cannot explain?  For each task, the script:
+For each task an OLS model ``GRS = intercept + slope * duration_seconds`` is
+fitted on the official training split only. Its standardized training
+residuals become the regression target of a fixed-count video model (Direct or
+Exemplar-Relative, see :mod:`lasana_osat.experiments.fixed_count`). Exemplar
+references are anchored by their standardized training residuals. At
+evaluation the predicted residual is returned to GRS units and added to the
+OLS prediction, and checkpoints are selected on unsmoothed validation CCC of
+that reconstructed GRS.
 
-1. fits ``GRS = intercept + slope * duration_seconds`` on official TRAIN only,
-2. defines ``visual_residual = actual_GRS - duration_prediction``,
-3. trains one X3D score branch to predict that residual, and
-4. reconstructs ``final_GRS = duration_prediction + visual_residual_prediction``.
-
-Duration is deliberately not supplied to the neural network.  It enters only
-through the frozen, training-only linear baseline.  The visual model therefore
-cannot improve by simply relearning duration.
-
-There is no TCN. Each video is represented as a sequence of X3D clip tokens.
-The original pretrained X3D representation is retained,
-and a shared 2048->attention_dim projection creates target and reference
-tokens. The target tokens feed two branches:
-
-1. an absolute branch that predicts the score directly from the target video,
-2. an exemplar branch that uses multi-head cross-attention against labelled
-   training references and predicts reference-relative score differences.
-
-Only score regression is active.  Error heads and error losses are disabled.
-The recommended first run is Peg Transfer with the exemplar-only branch,
-because that is the task where exemplar prediction previously improved most
-over absolute prediction while duration alone was already strong.
-
-Backbone policy
----------------
-* ``x3d_variant`` selects ``x3d_xs`` or ``x3d_m`` (default: ``x3d_m``).
-* The X3D stem and residual stages 1-3 are frozen.
-* X3D residual stage 4 and the original X3D head are trainable.
-* The attention/projection/pooling/regression modules are trainable.
-* Reference tokens are refreshed from the current shared backbone every epoch.
-  By default they are detached while each target video is optimized. This keeps
-  the exact two-pass feature-gradient method practical: Stage 4 is updated from
-  the target branch, while all references still use the same current backbone.
-
-Reference policy
-----------------
-* References are selected only from the official LASANA training split.
-* The default bank contains the highest-scoring training recordings.
-* Reference recordings are excluded from target training by default, avoiding
-  target/reference self-comparisons.
-* Validation and test labels are never used for reference selection.
-
-Sampling
---------
-The sampled frame-grid rate is configurable through ``sample_fps`` (default:
-4 Hz), and ``frames_per_clip`` is independently configurable (default: 16).
-The fixed observation budget K is derived from the median cached-grid duration
-of official TRAIN videos only. Every target, reference, validation video, and
-test video contributes exactly K clips. Each clip contains consecutive cached
-frames, while the K clip starts are distributed across the complete recording:
-training chooses one random start per temporal stratum on every epoch and
-evaluation uses deterministic stratum midpoints. This preserves full-procedure
-coverage without taking one contiguous K-clip crop.
-
-Augmentation
-------------
-With ``augmentation_backend="gpu"``, the dataset returns full cached-frame
-``uint8`` clips and ``prepare_clips`` applies a temporally consistent spatial
-and photometric transform, crop, conversion, and X3D normalization on CUDA.
-Validation/test clips and non-augmented training clips receive a deterministic
-center crop. ``augmentation_backend="cpu"`` remains available as a fallback.
-
-Recovery
---------
-The code keeps the robust behaviour of the Stage-4 direct-regression script:
-atomic best/last checkpoints, epoch rollback, RNG restoration, loader timeout,
-worker fallback, crash reports, evaluation-only recovery, and visible final
-split progress.
+Duration is never a model input: it enters only through the frozen OLS fit,
+so the video model cannot improve by relearning duration. The residual
+trainer reads the fixed-count frame cache and its ``metadata.json`` files.
 """
 
 from __future__ import annotations
@@ -87,21 +27,14 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-# Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
-# from Step 2. Keep both files in the same directory.
 from lasana_osat.experiments.base import Experiment, require_x3d_xs
 from lasana_osat.experiments.fixed_count import (
     FIXED_COUNT_CRITICAL_KEYS,
     _single_head_config,
     build_fixed_count_datasets,
-)
-from lasana_osat.models import (
-    X3D_VARIANT_SPECS,
-    _normalize_x3d_variant,
 )
 from lasana_osat.runtime import (
     _watchdog_touch,
@@ -125,16 +58,10 @@ from lasana_osat.core import (
 )
 
 
-VERSION = "2026-11-26-duration-visual-residual-train-ols-augmented-refs-v2"
-
-
 def _configure_x3d_sampling(config: dict) -> None:
-    """Resolve backbone and temporal settings before caching or model creation."""
-    variant = _normalize_x3d_variant(config.get("x3d_variant", "x3d_m"))
-    sample_fps = float(
-        config.get("sample_fps", config.get("frame_grid_fps", 4.0))
-    )
-    frames_per_clip = int(config.get("frames_per_clip", 16))
+    """Resolve X3D-XS temporal settings before caching or model creation."""
+    sample_fps = float(config.get("sample_fps", config.get("frame_grid_fps", 2.5)))
+    frames_per_clip = int(config.get("frames_per_clip", 4))
     candidate_stride = int(config.get("clip_candidate_stride_frames", 1))
     augmentation_backend = str(
         config.get("augmentation_backend", "cpu")
@@ -148,22 +75,16 @@ def _configure_x3d_sampling(config: dict) -> None:
     if augmentation_backend not in {"cpu", "gpu"}:
         raise ValueError("augmentation_backend must be 'cpu' or 'gpu'.")
 
-    config["x3d_variant"] = variant
+    config["x3d_variant"] = "x3d_xs"
     config["sample_fps"] = sample_fps
     # The existing frame-cache helper reads frame_grid_fps.
     config["frame_grid_fps"] = sample_fps
     config["frames_per_clip"] = frames_per_clip
     config["clip_candidate_stride_frames"] = candidate_stride
     config["augmentation_backend"] = augmentation_backend
-    config.setdefault("crop_size", X3D_VARIANT_SPECS[variant]["crop_size"])
-    if variant == "x3d_m":
-        # Sixteen-frame 224-pixel clips are substantially heavier than the old
-        # four-frame X3D-XS setting. These remain user-overridable.
-        config.setdefault("micro_batch_size_grad", 2)
-        config.setdefault("micro_batch_size_nograd", 4)
-    else:
-        config.setdefault("micro_batch_size_grad", 4)
-        config.setdefault("micro_batch_size_nograd", 8)
+    config.setdefault("crop_size", 182)
+    config.setdefault("micro_batch_size_grad", 4)
+    config.setdefault("micro_batch_size_nograd", 8)
 
 
 def _cache_lasana_frame_grids_with_heartbeat(
@@ -197,26 +118,6 @@ def _cache_lasana_frame_grids_with_heartbeat(
         
     return output
 
-# Representative error targets used by the LASANA paper (one per task).
-
-# The paper replaces global average pooling with global max pooling only for
-# the two brief, localized error events below.
-
-
-# -----------------------------------------------------------------------------
-# Reference selection
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Attention head: no TCN
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Feature extraction, reference refresh, training, and prediction
-# -----------------------------------------------------------------------------
-
 
 @torch.no_grad()
 def build_reference_feature_bank(
@@ -239,8 +140,6 @@ def build_reference_feature_bank(
     normalized_scores: List[float] = []
     actual_scores: List[float] = []
     duration_predictions: List[float] = []
-    normalized_durations: List[float] = []
-    error_targets: List[float] = []
     clip_counts: List[int] = []
 
     iterator = range(len(reference_dataset))
@@ -279,10 +178,6 @@ def build_reference_feature_bank(
         duration_predictions.append(
             float(sample["duration_baseline_prediction"].item())
         )
-        if "duration_norm" in sample:
-            normalized_durations.append(float(sample["duration_norm"].item()))
-        if "error_target" in sample:
-            error_targets.append(float(sample["error_target"].item()))
         clip_counts.append(int(sample["num_clips"]))
         del sample
         _watchdog_touch(force=True)
@@ -296,16 +191,6 @@ def build_reference_feature_bank(
         "features": feature_bank,
         "scores_norm": torch.tensor(
             normalized_scores, dtype=torch.float32, device=device
-        ),
-        "durations_norm": (
-            torch.tensor(normalized_durations, dtype=torch.float32, device=device)
-            if len(normalized_durations) == len(feature_bank)
-            else None
-        ),
-        "error_targets": (
-            torch.tensor(error_targets, dtype=torch.float32, device=device)
-            if len(error_targets) == len(feature_bank)
-            else None
         ),
         "scores_raw": raw_scores,
         "actual_scores": actual_scores,
@@ -538,19 +423,8 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
             "short_video_exception": False,
         }
 
-        duration_mean = float(
-            self.config.get("duration_mean_train", 0.0)
-        )
-        duration_std = max(
-            float(self.config.get("duration_std_train", 1.0)),
-            1e-8,
-        )
-        duration_norm = (duration_seconds - duration_mean) / duration_std
         sample["duration_seconds"] = torch.tensor(
             [duration_seconds], dtype=torch.float32
-        )
-        sample["duration_norm"] = torch.tensor(
-            [duration_norm], dtype=torch.float32
         )
         return sample
 
@@ -761,8 +635,6 @@ def _run_loader(
         _watchdog_touch(force=True)
         clips = batch["clips"]
         target = batch["target"]
-        error_target = batch.get("error_target")
-        duration_norm = batch.get("duration_norm")
         if training:
             if loss_fn is None:
                 raise ValueError("loss_fn is required during training.")
@@ -775,8 +647,6 @@ def _run_loader(
                 loss_fn,
                 device,
                 config,
-                duration_norm=duration_norm,
-                error_target=error_target,
                 scaler=scaler,
             )
         else:
@@ -786,44 +656,15 @@ def _run_loader(
                 reference_bank,
                 device,
                 config,
-                duration_norm=duration_norm,
             )
             if loss_fn is not None:
                 target_device = target.to(device, non_blocking=True)
                 pred_device = torch.tensor(
                     [pred_norm], dtype=torch.float32, device=device
                 )
-                objective_mode = str(
-                    config.get("objective_mode", "joint")
-                ).strip().lower()
-                eval_loss = pred_device.sum() * 0.0
-                if objective_mode != "error_only":
-                    eval_loss = eval_loss + float(
-                        config.get("regression_loss_weight", 1.0)
-                    ) * loss_fn(pred_device, target_device)
-                if objective_mode != "regression_only":
-                    if error_target is None:
-                        raise ValueError("Error target is missing during evaluation.")
-                    error_logit = torch.tensor(
-                        [branch_details["error_logit"]],
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    error_target_device = error_target.to(
-                        device=device, dtype=torch.float32, non_blocking=True
-                    )
-                    pos_weight = torch.tensor(
-                        [float(config.get("error_pos_weight", 1.0))],
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    eval_loss = eval_loss + float(
-                        config.get("error_loss_weight", 0.25)
-                    ) * F.binary_cross_entropy_with_logits(
-                        error_logit,
-                        error_target_device,
-                        pos_weight=pos_weight,
-                    )
+                eval_loss = pred_device.sum() * 0.0 + 1.0 * loss_fn(
+                    pred_device, target_device
+                )
                 loss = float(eval_loss.detach().cpu())
             else:
                 loss = float("nan")
@@ -871,11 +712,6 @@ def _run_loader(
                     "duration_seconds",
                     torch.tensor([float("nan")]),
                 ).reshape(-1)[0].item()
-            ),
-            "duration_norm": (
-                float(duration_norm.reshape(-1)[0].item())
-                if duration_norm is not None
-                else float("nan")
             ),
         }
         absolute_norm = float(branch_details.get("absolute_prediction_norm", float("nan")))
@@ -966,50 +802,6 @@ def _run_loader(
 # -----------------------------------------------------------------------------
 # Main training entry point
 # -----------------------------------------------------------------------------
-def _verify_dataset_mechanics(dataset, split_name="Train"):
-    print("\n" + "="*50)
-    print(f"🔍 DATASET SANITY CHECK: {split_name} 🔍")
-    print("="*50)
-    
-    # Fetch the very first video in the dataset
-    sample = dataset[0]
-    
-    print(f"Recording ID: {sample['recording_id']}")
-    
-    # 1. Verify Tensor Shapes and Types
-    clips = sample["clips"]
-    print(f"Clips shape: {tuple(clips.shape)}")
-    print(f"Clips dtype: {clips.dtype}")
-    
-    # 2. Verify Residual Math
-    actual_score = sample["actual_score"].item()
-    dur_prediction = sample["duration_baseline_prediction"].item()
-    raw_target = sample["raw_target"].item() # This should be the residual
-    
-    expected_residual = actual_score - dur_prediction
-    
-    print(f"\n--- Residual Math Verification ---")
-    print(f"Actual GRS Score:         {actual_score:.6f}")
-    print(f"Duration Prediction:    - {dur_prediction:.6f}")
-    print(f"----------------------------------------")
-    print(f"Calculated Residual:      {expected_residual:.6f}")
-    print(f"Dataset raw_target:       {raw_target:.6f}")
-    
-    if abs(expected_residual - raw_target) < 1e-5:
-        print("✅ Residual math matches perfectly.")
-    else:
-        print("❌ Residual math MISMATCH!")
-        
-    print(f"\nNormalized Target:        {sample['target'].item():.6f}")
-    print(f"Duration Seconds:         {sample['duration_seconds'].item():.2f}")
-    print(f"Duration Norm:            {sample['duration_norm'].item():.6f}")
-    print(f"Total Candidate Clips:    {sample.get('total_candidate_clips', 'N/A')}")
-    print("="*50 + "\n")
-
-
-# Clear public entry point for the Step 3B residual experiment.
-
-
 RESIDUAL_CRITICAL_KEYS = tuple(
     key
     for key in FIXED_COUNT_CRITICAL_KEYS
@@ -1037,9 +829,7 @@ class DurationResidualExperiment(Experiment):
     fit; GRS is reconstructed as OLS prediction + residual (Section 2.6.3)."""
 
     name = "duration_residual"
-    version = VERSION
     target_name = "visual residual"
-    uses_error_labels = False
     # Paper 2.7.2: residual models select on unsmoothed validation CCC of the
     # reconstructed GRS.
     default_ccc_smoothing = 0.0
@@ -1054,51 +844,12 @@ class DurationResidualExperiment(Experiment):
     def after_checkpoint_config(self, config: dict) -> None:
         require_x3d_xs(config)
         _configure_x3d_sampling(config)
-        expected = {
-            "objective_mode": "regression_only",
-            "enable_error_prediction": False,
-            "selection_metric": "ccc",
-            "duration_control": False,
-            "duration": False,
-            "use_duration_control": False,
-        }
-        incompatible = {
-            key: config.get(key) for key, value in expected.items() if config.get(key) != value
-        }
-        if incompatible:
-            raise RuntimeError(
-                "The selected checkpoint is not a duration-plus-visual-residual "
-                f"checkpoint; incompatible settings: {incompatible}. Use a new "
-                "output directory with run_mode='restart'."
-            )
 
     def method_name(self, config: dict, task: str, seed: int) -> str:
-        fps_tag = f"{float(config['sample_fps']):g}".replace(".", "p")
-        requested_k = int(config.get("duration_controlled_fixed_k", 0) or 0)
-        k_tag = f"K{requested_k}" if requested_k > 0 else "KMED"
-        task_tag = {
-            "PegTransfer": "PEG",
-            "CircleCutting": "CUT",
-            "BalloonResection": "BAL",
-            "SutureAndKnot": "SUT",
-        }.get(task, task[:3].upper())
-        head_tag = "EX" if config["prediction_mode"] == "exemplar_only" else "ABS"
-        default = (
-            f"VRES_{task_tag}_{head_tag}_XS_{k_tag}_"
-            f"F{int(config['frames_per_clip'])}_{fps_tag}FPS_S{seed}"
-        )
-        method_name = str(config.get("method_name", default)).strip()
-        if not method_name or any(
-            not (character.isalnum() or character in {"_", "-", "."})
-            for character in method_name
-        ):
-            raise ValueError(
-                "method_name may contain only letters, numbers, '_', '-', and '.'."
-            )
-        return method_name
+        return f"DurationResidual_{task}_{config['prediction_mode']}_seed{seed}"
 
     def default_output_root(self, root: str) -> Path:
-        return Path(root) / "Results_Duration_Visual_Residual"
+        return Path(root) / "Results_DurationResidual"
 
     def prepare_frames(self, *, records, train_records_all, val_records, test_records, config):
         frame_dirs = _cache_lasana_frame_grids_with_heartbeat(records, config)
@@ -1127,7 +878,6 @@ class DurationResidualExperiment(Experiment):
 
     def build_datasets(self, **kwargs) -> dict:
         datasets = build_fixed_count_datasets(LasanaX3DVideoDatasetWithDuration, **kwargs)
-        _verify_dataset_mechanics(datasets["train"], split_name="Train")
         return datasets
 
     def on_train_epoch(self, datasets: dict, epoch: int) -> None:

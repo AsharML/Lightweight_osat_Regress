@@ -1,73 +1,15 @@
-"""
-Stage-4 X3D variable-duration-controlled LASANA score regression and
-video-level error recognition with either the absolute or exemplar head.
+"""Fixed-count sampling (Sections 2.3.2 and 2.6.2).
 
-This is Step 6 in the proposed experimental sequence:
+Within a task every recording contributes the same number of clips, K: the
+median 2.5-Hz-equivalent frame count of the official training split divided by
+four and rounded up. Each recording is uniformly resampled to 4K native frames
+(both endpoints included), the 4K-3 valid four-frame clip starts are split into
+K strata, and one start is taken per stratum: random each epoch for training
+targets, the earlier midpoint for references, validation and test.
 
-    Stage-4 X3D + absolute target branch + exemplar cross-attention
-
-There is no TCN. Each video is represented as a sequence of X3D clip tokens.
-The original pretrained X3D representation is retained,
-and a shared 2048->attention_dim projection creates target and reference
-tokens. The target tokens feed two branches:
-
-1. an absolute branch that predicts the score directly from the target video,
-2. an exemplar branch that uses multi-head cross-attention against labelled
-   training references and predicts reference-relative score differences.
-
-The same two visual branches also predict the representative binary LASANA
-error for the selected task. Error logits are fused separately from the score
-predictions. Duration is never supplied to the error heads. The script supports
-joint score/error training, score-only ablation, and error-only training that
-matches the LASANA benchmark objective and checkpoint-selection strategy.
-
-Backbone policy
----------------
-* ``x3d_variant`` selects ``x3d_xs`` or ``x3d_m`` (default: ``x3d_xs``).
-* The X3D stem and residual stages 1-3 are frozen.
-* X3D residual stage 4 and the original X3D head are trainable.
-* The attention/projection/pooling/regression modules are trainable.
-* Reference tokens are refreshed from the current shared backbone every epoch.
-  By default they are detached while each target video is optimized. This keeps
-  the exact two-pass feature-gradient method practical: Stage 4 is updated from
-  the target branch, while all references still use the same current backbone.
-
-Reference policy
-----------------
-* References are selected only from the official LASANA training split.
-* The default bank contains the highest-scoring training recordings.
-* Reference recordings are excluded from target training by default, avoiding
-  target/reference self-comparisons.
-* Validation and test labels are never used for reference selection.
-
-Sampling
---------
-The fixed observation budget K is derived from the median number of frames
-that the official TRAIN videos would contain on the 2.5-Hz frame grid. The raw
-source videos are then uniformly resampled once to exactly K *
-``frames_per_clip`` distinct cached frames. Every target, reference, validation
-video, and test video therefore contributes exactly K clips without padding or
-forced source-frame reuse. The K clip starts are distributed across the full
-resampled recording: training targets choose one random start per temporal
-stratum on every epoch, whereas validation, test, and all references use
-deterministic stratum midpoints. Randomized starts can make adjacent training
-clips share cached frames, but the cached source-frame pool itself contains no
-repeated indices.
-
-Augmentation
-------------
-With ``augmentation_backend="gpu"``, the dataset returns full cached-frame
-``uint8`` clips and ``prepare_clips`` applies a temporally consistent spatial
-and photometric transform, crop, conversion, and X3D normalization on CUDA.
-Validation/test clips and non-augmented training clips receive a deterministic
-center crop. ``augmentation_backend="cpu"`` remains available as a fallback.
-
-Recovery
---------
-The code keeps the robust behaviour of the Stage-4 direct-regression script:
-atomic best/last checkpoints, epoch rollback, RNG restoration, loader timeout,
-worker fallback, crash reports, evaluation-only recovery, and visible final
-split progress.
+Direct Regression (``absolute_only``) or Exemplar-Relative Regression
+(``exemplar_only``) is trained alone, without fusion or consistency
+regularization, and recording duration is never a model input.
 """
 
 from __future__ import annotations
@@ -84,13 +26,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-# Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
-# from Step 2. Keep both files in the same directory.
 from lasana_osat.experiments.base import Experiment, require_x3d_xs
-from lasana_osat.models import (
-    X3D_VARIANT_SPECS,
-    _normalize_x3d_variant,
-)
 from lasana_osat.runtime import (
     _watchdog_touch,
 )
@@ -105,22 +41,10 @@ from lasana_osat.core import (
 )
 
 
-VERSION = "2026-08-28-exaqa-fixed-k-source-resampling-gpu-aug-v3"
-
-
 def _configure_x3d_sampling(config: dict) -> None:
-    """Resolve backbone and temporal settings before caching or model creation."""
-    variant = _normalize_x3d_variant(config.get("x3d_variant", "x3d_xs"))
-    variant_spec = X3D_VARIANT_SPECS[variant]
-    sample_fps = float(
-        config.get(
-            "sample_fps",
-            config.get("frame_grid_fps", variant_spec["native_grid_fps"]),
-        )
-    )
-    frames_per_clip = int(
-        config.get("frames_per_clip", variant_spec["native_num_frames"])
-    )
+    """Resolve X3D-XS temporal settings before caching or model creation."""
+    sample_fps = float(config.get("sample_fps", config.get("frame_grid_fps", 2.5)))
+    frames_per_clip = int(config.get("frames_per_clip", 4))
     candidate_stride = int(config.get("clip_candidate_stride_frames", 1))
     augmentation_backend = str(
         config.get("augmentation_backend", "gpu")
@@ -134,23 +58,17 @@ def _configure_x3d_sampling(config: dict) -> None:
     if augmentation_backend not in {"cpu", "gpu"}:
         raise ValueError("augmentation_backend must be 'cpu' or 'gpu'.")
 
-    config["x3d_variant"] = variant
+    config["x3d_variant"] = "x3d_xs"
     config["sample_fps"] = sample_fps
-    # Retain the legacy aliases for model/config compatibility. The fixed-count
-    # cache itself is built directly from native source frames below.
+    # The shared frame-cache helpers read frame_grid_fps; the fixed-count cache
+    # itself is built directly from native source frames below.
     config["frame_grid_fps"] = sample_fps
     config["frames_per_clip"] = frames_per_clip
     config["clip_candidate_stride_frames"] = candidate_stride
     config["augmentation_backend"] = augmentation_backend
-    config.setdefault("crop_size", variant_spec["crop_size"])
-    if variant == "x3d_m":
-        # Sixteen-frame 224-pixel clips are substantially heavier than the old
-        # four-frame X3D-XS setting. These remain user-overridable.
-        config.setdefault("micro_batch_size_grad", 2)
-        config.setdefault("micro_batch_size_nograd", 4)
-    else:
-        config.setdefault("micro_batch_size_grad", 4)
-        config.setdefault("micro_batch_size_nograd", 8)
+    config.setdefault("crop_size", 182)
+    config.setdefault("micro_batch_size_grad", 4)
+    config.setdefault("micro_batch_size_nograd", 8)
 
 
 def _cache_lasana_frame_grids_with_heartbeat(
@@ -238,27 +156,6 @@ def _fixed_count_frame_pool_dir(
         / tag
         / record.recording_id
     )
-
-
-# Representative error targets used by the LASANA paper (one per task).
-
-# The paper replaces global average pooling with global max pooling only for
-# the two brief, localized error events below.
-
-
-# -----------------------------------------------------------------------------
-# Reference selection
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Attention head: no TCN
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Feature extraction, reference refresh, training, and prediction
-# -----------------------------------------------------------------------------
 
 
 class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
@@ -466,27 +363,8 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
                 f"Source-video timing is missing for {record.recording_id}."
             )
         duration_seconds = float(source_metadata["duration_seconds"])
-        duration_mean = float(
-            self.config.get("duration_mean_train", 0.0)
-        )
-        duration_std = max(
-            float(self.config.get("duration_std_train", 1.0)),
-            1e-8,
-        )
-        duration_norm = (duration_seconds - duration_mean) / duration_std
         sample["duration_seconds"] = torch.tensor(
             [duration_seconds], dtype=torch.float32
-        )
-        sample["duration_norm"] = torch.tensor(
-            [duration_norm], dtype=torch.float32
-        )
-        labels = self.config.get("error_labels_by_id", {})
-        if record.recording_id not in labels:
-            raise KeyError(
-                f"No LASANA error label was loaded for {record.recording_id!r}."
-            )
-        sample["error_target"] = torch.tensor(
-            [float(labels[record.recording_id])], dtype=torch.float32
         )
         return sample
 
@@ -845,45 +723,22 @@ def _cache_one_fixed_count_frame_pool(
 # Clear public entry point for this separate sampling experiment.
 
 
-_HEAD_ALIASES = {
-    "absolute": "absolute_only",
-    "abs_only": "absolute_only",
-    "direct": "absolute_only",
-    "exemplar": "exemplar_only",
-    "relative": "exemplar_only",
-    "reference": "exemplar_only",
-}
-
-
 def _single_head_config(config: dict, default_mode: str) -> None:
     """Fixed-count and residual models use one head: no fusion, consistency,
     auxiliary losses, or explicit duration input (Section 2.5.4)."""
     mode = str(config.get("prediction_mode", default_mode)).strip().lower()
-    mode = _HEAD_ALIASES.get(mode, mode)
     if mode not in {"absolute_only", "exemplar_only"}:
         raise ValueError(
             "This experiment has no fusion: prediction_mode must be "
             "'absolute_only' or 'exemplar_only'."
         )
     config["prediction_mode"] = mode
-    config["error_prediction_mode"] = mode
     for key in (
         "consistency_loss_weight",
-        "error_consistency_loss_weight",
         "absolute_aux_loss_weight",
         "exemplar_aux_loss_weight",
-        "absolute_error_aux_loss_weight",
-        "exemplar_error_aux_loss_weight",
     ):
         config[key] = 0.0
-    for key in (
-        "duration_control",
-        "duration",
-        "use_duration_control",
-        "contiguous_duration_control",
-    ):
-        config[key] = False
-    config["variable_duration_control"] = True
 
 
 FIXED_COUNT_CRITICAL_KEYS = (
@@ -891,7 +746,6 @@ FIXED_COUNT_CRITICAL_KEYS = (
     "sample_fps",
     "frames_per_clip",
     "clip_candidate_stride_frames",
-    "variable_duration_control",
     "duration_controlled_fixed_k",
     "duration_controlled_k_source",
     "duration_controlled_k_source_fps",
@@ -933,7 +787,6 @@ class FixedCountExperiment(Experiment):
     """Fixed-count sampling: K clips per recording within a task (Section 2.3.2)."""
 
     name = "fixed_count"
-    version = VERSION
     default_ccc_smoothing = 0.5
     critical_config_keys = FIXED_COUNT_CRITICAL_KEYS
 
@@ -953,24 +806,13 @@ class FixedCountExperiment(Experiment):
         )
 
     def method_name(self, config: dict, task: str, seed: int) -> str:
-        k_source_fps_tag = (
-            f"{float(config['duration_controlled_k_source_fps']):g}".replace(".", "p")
-        )
-        sampling_name = (
-            f"FULLSPAN_RESAMPLED_K{int(config['duration_controlled_fixed_k'])}_"
-            f"F{int(config['frames_per_clip'])}_"
-            f"N{int(config['duration_controlled_resampled_frames_per_video'])}_"
-            f"KSRCFPS{k_source_fps_tag}"
-        )
         return (
-            f"{str(config['x3d_variant']).upper()}_Stage4_VariableDurationControl_LASANA_"
-            f"{task}_{config.get('preset_name', 'native_100pct')}_"
-            f"R{max(1, int(config.get('num_references', 3)))}_"
-            f"REF{config.get('reference_selection', 'top')}_{sampling_name}_seed{seed}"
+            f"FixedCount_{task}_{config['prediction_mode']}_"
+            f"K{int(config['duration_controlled_fixed_k'])}_seed{seed}"
         )
 
     def default_output_root(self, root: str) -> Path:
-        return Path(root) / "Results_X3D_Stage4_Variable_Duration_Control"
+        return Path(root) / "Results_FixedCount"
 
     def prepare_frames(self, *, records, train_records_all, val_records, test_records, config):
         return _cache_lasana_frame_grids_with_heartbeat(records, config)

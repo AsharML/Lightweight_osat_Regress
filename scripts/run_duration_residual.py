@@ -43,7 +43,7 @@ RESIDUAL_CONFIG = {
     "start_from_best_model": True,
     "reuse_data_config_from_checkpoint": False,
 
-    # Selected trainer defaults. K=0 reads the budget from the fixed-count cache.
+    # Trainer defaults, listed for reference. K=0 reads the budget from the fixed-count cache.
     # "duration_controlled_fixed_k": 0,
     # "duration_baseline_type": "linear_ols",
     # "clip_candidate_stride_frames": 1,
@@ -56,7 +56,6 @@ RESIDUAL_CONFIG = {
     # "attention_learning_rate": 1e-4,
     # "huber_delta": 0.5,
     # "max_epochs": 200,
-    # "selection_metric": "ccc",
     # "selection_min_delta": 0.0,
 }
 
@@ -92,7 +91,6 @@ def main() -> None:
     optional = parser.add_argument_group("optional run settings")
     optional.add_argument(
         "--preset",
-        "--head",
         choices=PRESETS,
         default=DEFAULT_PRESET,
         help="Residual scoring formulation (default: direct).",

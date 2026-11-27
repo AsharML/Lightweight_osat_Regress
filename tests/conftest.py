@@ -8,8 +8,8 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-# Tests marked ``lasana`` read the real dataset; they are skipped when it is absent.
-LASANA_ROOT = Path(os.environ.get("LASANA_ROOT", r"D:\Ashar\Majep\LASANA"))
+# Tests marked ``lasana`` read the dataset at $LASANA_ROOT; skipped when unset.
+LASANA_ROOT = Path(os.environ.get("LASANA_ROOT", ""))
 
 
 def pytest_configure(config):
@@ -18,6 +18,6 @@ def pytest_configure(config):
 
 @pytest.fixture
 def lasana_root():
-    if not (LASANA_ROOT / "Annotation").is_dir():
-        pytest.skip(f"LASANA dataset not found at {LASANA_ROOT}")
+    if not os.environ.get("LASANA_ROOT") or not (LASANA_ROOT / "Annotation").is_dir():
+        pytest.skip("set LASANA_ROOT to the LASANA dataset folder to run this test")
     return LASANA_ROOT

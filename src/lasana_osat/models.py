@@ -9,24 +9,8 @@ from typing import Tuple
 import math
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from lasana_osat.core import TrainableX3DXS
-
-
-X3D_VARIANT_SPECS = {
-    "x3d_xs": {"native_num_frames": 4, "native_grid_fps": 2.5, "crop_size": 182},
-    "x3d_m": {"native_num_frames": 16, "native_grid_fps": 6.0, "crop_size": 224},
-}
-
-
-def _normalize_x3d_variant(value: object) -> str:
-    variant = str(value).strip().lower().replace("-", "_")
-    aliases = {"xs": "x3d_xs", "m": "x3d_m"}
-    variant = aliases.get(variant, variant)
-    if variant not in X3D_VARIANT_SPECS:
-        raise ValueError("x3d_variant must be 'x3d_xs' or 'x3d_m'.")
-    return variant
 
 
 def _sinusoidal_encoding(
@@ -69,19 +53,18 @@ class TemporalAttentionPooling(nn.Module):
 
 
 class MultiReferenceCrossAttentionHead(nn.Module):
-    """Target-video absolute prediction plus exemplar-relative attention.
+    """Scoring head shared by every formulation (Section 2.5).
 
-    The existing exemplar branch is preserved:
-        target tokens -> cross-attention to each reference -> relative score
-        -> reference score addition -> reference-gated exemplar prediction.
-
-    Step 6 adds an absolute target branch:
-        target tokens -> temporal pooling -> direct score prediction.
-
-    The final prediction can be configured as exemplar-only, absolute-only,
-    or learned fusion. This lets the same code produce the ablations needed
-    for the paper without changing the data pipeline.
+    * Direct branch: target tokens -> attentive temporal pooling -> score.
+    * Exemplar branch: target tokens cross-attend to each reference, a relative
+      head predicts target-minus-reference, the reference score is added, and
+      a learned gate weights the reference-anchored predictions.
+    * ``prediction_mode`` selects ``absolute_only`` (Direct Regression),
+      ``exemplar_only`` (Exemplar-Relative Regression) or ``fused`` (Mean
+      Fusion: the arithmetic mean of the two branches).
     """
+
+    PREDICTION_MODES = ("fused", "absolute_only", "exemplar_only")
 
     def __init__(self, input_dim: int, config: dict):
         super().__init__()
@@ -132,38 +115,10 @@ class MultiReferenceCrossAttentionHead(nn.Module):
             dropout=float(config.get("pooling_attention_dropout", 0.10)),
         )
 
-        # Optional LASANA-style duration input. Duration is standardized using
-        # official training recordings only. The same encoder is shared by the
-        # absolute and exemplar branches: the absolute branch receives the
-        # target-duration embedding, while the exemplar branch receives the
-        # target-minus-reference duration embedding for each comparison.
-        self.use_duration_control = bool(
-            config.get(
-                "duration_control",
-                config.get(
-                    "duration",
-                    config.get("use_duration_control", False),
-                ),
-            )
-        )
-        self.duration_embedding_dim = max(
-            1, int(config.get("duration_embedding_dim", 16))
-        )
-        self.duration_mlp: Optional[nn.Module] = None
-        if self.use_duration_control:
-            self.duration_mlp = nn.Sequential(
-                nn.Linear(1, self.duration_embedding_dim),
-                nn.GELU(),
-                nn.LayerNorm(self.duration_embedding_dim),
-            )
-
         regression_hidden = int(config.get("regression_hidden_dim", 128))
         regression_dropout = float(config.get("regression_dropout", 0.20))
-        relative_input_dim = self.attention_dim
-        if self.use_duration_control:
-            relative_input_dim += self.duration_embedding_dim
         self.relative_score_head = self._make_score_head(
-            relative_input_dim, regression_hidden, regression_dropout
+            self.attention_dim, regression_hidden, regression_dropout
         )
 
         aggregation = str(config.get("reference_aggregation", "gated")).lower()
@@ -182,34 +137,16 @@ class MultiReferenceCrossAttentionHead(nn.Module):
         else:
             self.reference_gate = None
 
-        # ----------------------- Step 6: absolute branch -----------------------
+        # Direct (absolute) branch.
         self.use_absolute_branch = bool(config.get("use_absolute_branch", True))
         prediction_mode = str(config.get("prediction_mode", "fused")).lower()
-        aliases = {
-            "fusion": "fused",
-            "abs_exemplar_fusion": "fused",
-            "absolute_exemplar_fusion": "fused",
-            "absolute": "absolute_only",
-            "abs_only": "absolute_only",
-            "exemplar": "exemplar_only",
-            "relative": "exemplar_only",
-            "reference": "exemplar_only",
-        }
-        prediction_mode = aliases.get(prediction_mode, prediction_mode)
-        if prediction_mode not in {"fused", "absolute_only", "exemplar_only"}:
+        if prediction_mode not in self.PREDICTION_MODES:
             raise ValueError(
-                "prediction_mode must be 'fused', 'absolute_only', or "
-                "'exemplar_only'."
+                "prediction_mode must be 'fused', 'absolute_only', or 'exemplar_only'."
             )
         if prediction_mode in {"fused", "absolute_only"} and not self.use_absolute_branch:
-            raise ValueError(
-                "prediction_mode requires use_absolute_branch=True."
-            )
+            raise ValueError("prediction_mode requires use_absolute_branch=True.")
         self.prediction_mode = prediction_mode
-
-        absolute_input_dim = self.attention_dim
-        if self.use_absolute_branch and self.use_duration_control:
-            absolute_input_dim += self.duration_embedding_dim
 
         absolute_pooling_mode = str(
             config.get("absolute_pooling_mode", pooling_mode)
@@ -230,132 +167,13 @@ class MultiReferenceCrossAttentionHead(nn.Module):
                 )),
             )
             self.absolute_score_head = self._make_score_head(
-                absolute_input_dim,
+                self.attention_dim,
                 int(config.get("absolute_hidden_dim", regression_hidden)),
                 float(config.get("absolute_dropout", regression_dropout)),
             )
         else:
             self.absolute_pool = None
             self.absolute_score_head = None
-
-        fusion_mode = str(config.get("fusion_mode", "gated")).lower()
-        if fusion_mode not in {"gated", "mean"}:
-            raise ValueError("fusion_mode must be 'gated' or 'mean'.")
-        self.fusion_mode = fusion_mode
-        if self.prediction_mode == "fused" and fusion_mode == "gated":
-            fusion_hidden = int(config.get("fusion_gate_hidden_dim", 64))
-            fusion_dropout = float(config.get("fusion_gate_dropout", 0.10))
-            # [absolute pooled target, weighted exemplar relation, absolute pred, exemplar pred]
-            self.fusion_gate = nn.Sequential(
-                nn.Linear(2 * self.attention_dim + 2, max(1, fusion_hidden)),
-                nn.GELU(),
-                nn.Dropout(fusion_dropout),
-                nn.Linear(max(1, fusion_hidden), 1),
-            )
-        else:
-            self.fusion_gate = None
-
-        # ---------------- LASANA video-level error recognition ----------------
-        self.enable_error_prediction = bool(
-            config.get("enable_error_prediction", True)
-        )
-        self.error_prediction_mode = str(
-            config.get("error_prediction_mode", "fused")
-        ).strip().lower()
-        self.error_prediction_mode = aliases.get(
-            self.error_prediction_mode, self.error_prediction_mode
-        )
-        if self.error_prediction_mode not in {
-            "fused", "absolute_only", "exemplar_only"
-        }:
-            raise ValueError(
-                "error_prediction_mode must be 'fused', 'absolute_only', or "
-                "'exemplar_only'."
-            )
-        if (
-            self.enable_error_prediction
-            and self.error_prediction_mode in {"fused", "absolute_only"}
-            and not self.use_absolute_branch
-        ):
-            raise ValueError(
-                "The selected error_prediction_mode requires "
-                "use_absolute_branch=True."
-            )
-
-        error_pooling_mode = str(
-            config.get("error_pooling_mode", "mean")
-        ).strip().lower()
-        if error_pooling_mode not in {"mean", "max"}:
-            raise ValueError("error_pooling_mode must be 'mean' or 'max'.")
-        self.error_pooling_mode = error_pooling_mode
-        self.error_use_reference_label = bool(
-            config.get("error_use_reference_label", True)
-        )
-
-        if self.enable_error_prediction:
-            error_hidden = int(config.get("error_hidden_dim", regression_hidden))
-            error_dropout = float(
-                config.get("error_dropout", regression_dropout)
-            )
-            self.absolute_error_head = self._make_score_head(
-                self.attention_dim, error_hidden, error_dropout
-            )
-            exemplar_error_input_dim = self.attention_dim + int(
-                self.error_use_reference_label
-            )
-            self.exemplar_error_head = self._make_score_head(
-                exemplar_error_input_dim, error_hidden, error_dropout
-            )
-
-            error_aggregation = str(
-                config.get(
-                    "error_reference_aggregation", self.reference_aggregation
-                )
-            ).strip().lower()
-            if error_aggregation not in {"mean", "gated"}:
-                raise ValueError(
-                    "error_reference_aggregation must be 'mean' or 'gated'."
-                )
-            self.error_reference_aggregation = error_aggregation
-            if error_aggregation == "gated":
-                gate_hidden = int(config.get("error_reference_gate_hidden_dim", 64))
-                gate_dropout = float(config.get("error_reference_gate_dropout", 0.10))
-                self.error_reference_gate = nn.Sequential(
-                    nn.Linear(self.attention_dim + 1, max(1, gate_hidden)),
-                    nn.GELU(),
-                    nn.Dropout(gate_dropout),
-                    nn.Linear(max(1, gate_hidden), 1),
-                )
-            else:
-                self.error_reference_gate = None
-
-            error_fusion_mode = str(
-                config.get("error_fusion_mode", self.fusion_mode)
-            ).strip().lower()
-            if error_fusion_mode not in {"mean", "gated"}:
-                raise ValueError("error_fusion_mode must be 'mean' or 'gated'.")
-            self.error_fusion_mode = error_fusion_mode
-            if (
-                self.error_prediction_mode == "fused"
-                and error_fusion_mode == "gated"
-            ):
-                fusion_hidden = int(config.get("error_fusion_gate_hidden_dim", 64))
-                fusion_dropout = float(config.get("error_fusion_gate_dropout", 0.10))
-                self.error_fusion_gate = nn.Sequential(
-                    nn.Linear(2 * self.attention_dim + 2, max(1, fusion_hidden)),
-                    nn.GELU(),
-                    nn.Dropout(fusion_dropout),
-                    nn.Linear(max(1, fusion_hidden), 1),
-                )
-            else:
-                self.error_fusion_gate = None
-        else:
-            self.absolute_error_head = None
-            self.exemplar_error_head = None
-            self.error_reference_aggregation = "mean"
-            self.error_reference_gate = None
-            self.error_fusion_mode = "mean"
-            self.error_fusion_gate = None
 
     @staticmethod
     def _make_score_head(embed_dim: int, hidden_dim: int, dropout: float) -> nn.Module:
@@ -393,16 +211,19 @@ class MultiReferenceCrossAttentionHead(nn.Module):
             ).unsqueeze(0)
         return tokens
 
+    @staticmethod
+    def _mean_pool(tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        weights = torch.full(
+            (tokens.shape[0], tokens.shape[1]),
+            1.0 / max(1, tokens.shape[1]),
+            device=tokens.device,
+            dtype=tokens.dtype,
+        )
+        return tokens.mean(dim=1), weights
+
     def _pool(self, relation_tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.pooling_mode == "mean":
-            pooled = relation_tokens.mean(dim=1)
-            weights = torch.full(
-                (relation_tokens.shape[0], relation_tokens.shape[1]),
-                1.0 / max(1, relation_tokens.shape[1]),
-                device=relation_tokens.device,
-                dtype=relation_tokens.dtype,
-            )
-            return pooled, weights
+            return self._mean_pool(relation_tokens)
         return self.attentive_pool(relation_tokens)
 
     def _absolute_pool_tokens(
@@ -411,49 +232,14 @@ class MultiReferenceCrossAttentionHead(nn.Module):
         if not self.use_absolute_branch or self.absolute_pool is None:
             raise RuntimeError("Absolute branch is disabled.")
         if self.absolute_pooling_mode == "mean":
-            pooled = target_tokens.mean(dim=1)
-            weights = torch.full(
-                (target_tokens.shape[0], target_tokens.shape[1]),
-                1.0 / max(1, target_tokens.shape[1]),
-                device=target_tokens.device,
-                dtype=target_tokens.dtype,
-            )
-            return pooled, weights
+            return self._mean_pool(target_tokens)
         return self.absolute_pool(target_tokens)
-
-    def _duration_embedding(
-        self,
-        duration_norm: Optional[torch.Tensor],
-        target_tokens: torch.Tensor,
-    ) -> Optional[torch.Tensor]:
-        if not self.use_duration_control:
-            return None
-        if self.duration_mlp is None:
-            raise RuntimeError("Duration embedding module is unavailable.")
-        if duration_norm is None:
-            raise ValueError(
-                "duration_control=True but a normalized duration was not provided."
-            )
-        duration = duration_norm.to(
-            device=target_tokens.device,
-            dtype=target_tokens.dtype,
-        ).reshape(1, 1)
-        return self.duration_mlp(duration)
-
-    def _error_pool_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Paper-style temporal pooling for a video-level binary error."""
-        if self.error_pooling_mode == "max":
-            return torch.max(tokens, dim=1).values
-        return torch.mean(tokens, dim=1)
 
     def forward(
         self,
         target_features: torch.Tensor,
         reference_features: Sequence[torch.Tensor],
         reference_scores_norm: torch.Tensor,
-        target_duration_norm: Optional[torch.Tensor] = None,
-        reference_durations_norm: Optional[torch.Tensor] = None,
-        reference_error_targets: Optional[torch.Tensor] = None,
         return_details: bool = False,
     ):
         if len(reference_features) == 0:
@@ -462,60 +248,22 @@ class MultiReferenceCrossAttentionHead(nn.Module):
             raise ValueError(
                 "reference_scores_norm and reference_features have different lengths."
             )
-        if self.use_duration_control:
-            if reference_durations_norm is None:
-                raise ValueError(
-                    "duration_control=True but reference_durations_norm was not provided."
-                )
-            if reference_durations_norm.numel() != len(reference_features):
-                raise ValueError(
-                    "reference_durations_norm and reference_features have "
-                    "different lengths."
-                )
-        if self.enable_error_prediction:
-            if reference_error_targets is None:
-                raise ValueError(
-                    "Error prediction is enabled but reference_error_targets "
-                    "was not provided."
-                )
-            if reference_error_targets.numel() != len(reference_features):
-                raise ValueError(
-                    "reference_error_targets and reference_features have "
-                    "different lengths."
-                )
 
         target_tokens = self.encode(target_features)
-        target_duration_embedding = self._duration_embedding(
-            target_duration_norm, target_tokens
-        )
 
-        # Absolute branch: direct target-video score.
+        # Direct branch: score from the target video alone.
         absolute_prediction: Optional[torch.Tensor] = None
         absolute_pooled: Optional[torch.Tensor] = None
         absolute_pool_weights: Optional[torch.Tensor] = None
-        absolute_error_logit: Optional[torch.Tensor] = None
-        absolute_error_pooled: Optional[torch.Tensor] = None
         if self.use_absolute_branch:
             absolute_pooled, absolute_pool_weights = self._absolute_pool_tokens(
                 target_tokens
             )
-            absolute_input = absolute_pooled
-            if target_duration_embedding is not None:
-                absolute_input = torch.cat(
-                    [absolute_input, target_duration_embedding], dim=1
-                )
-            absolute_prediction = self.absolute_score_head(absolute_input).reshape(1)
-            if self.enable_error_prediction:
-                absolute_error_pooled = self._error_pool_tokens(target_tokens)
-                absolute_error_logit = self.absolute_error_head(
-                    absolute_error_pooled
-                ).reshape(1)
+            absolute_prediction = self.absolute_score_head(absolute_pooled).reshape(1)
 
         # Exemplar branch: target queries attend to each reference.
         per_reference_predictions: List[torch.Tensor] = []
         pooled_relations: List[torch.Tensor] = []
-        per_reference_error_logits: List[torch.Tensor] = []
-        pooled_error_relations: List[torch.Tensor] = []
         cross_weights: List[torch.Tensor] = []
         temporal_weights: List[torch.Tensor] = []
 
@@ -531,35 +279,8 @@ class MultiReferenceCrossAttentionHead(nn.Module):
                 target_tokens + self.attention_dropout(attended)
             )
             pooled, pool_weights = self._pool(relation_tokens)
-            relative_input = pooled
-            if target_duration_embedding is not None:
-                reference_duration_embedding = self._duration_embedding(
-                    reference_durations_norm[index], target_tokens
-                )
-                duration_relation = (
-                    target_duration_embedding - reference_duration_embedding
-                )
-                relative_input = torch.cat(
-                    [relative_input, duration_relation], dim=1
-                )
-            delta = self.relative_score_head(relative_input).reshape(-1)
+            delta = self.relative_score_head(pooled).reshape(-1)
             prediction = delta + reference_scores_norm[index].reshape(1)
-
-            if self.enable_error_prediction:
-                error_pooled = self._error_pool_tokens(relation_tokens)
-                error_input = error_pooled
-                reference_error = reference_error_targets[index].to(
-                    device=error_pooled.device,
-                    dtype=error_pooled.dtype,
-                ).reshape(1, 1)
-                if self.error_use_reference_label:
-                    centered_reference_error = 2.0 * reference_error - 1.0
-                    error_input = torch.cat(
-                        [error_input, centered_reference_error], dim=1
-                    )
-                error_logit = self.exemplar_error_head(error_input).reshape(1)
-                per_reference_error_logits.append(error_logit)
-                pooled_error_relations.append(error_pooled.squeeze(0))
 
             per_reference_predictions.append(prediction)
             pooled_relations.append(pooled.squeeze(0))
@@ -589,42 +310,6 @@ class MultiReferenceCrossAttentionHead(nn.Module):
             keepdim=True,
         )  # 1,D
 
-        exemplar_error_logit: Optional[torch.Tensor] = None
-        exemplar_error_summary: Optional[torch.Tensor] = None
-        error_reference_weights: Optional[torch.Tensor] = None
-        error_logits: Optional[torch.Tensor] = None
-        if self.enable_error_prediction:
-            error_logits = torch.cat(per_reference_error_logits, dim=0)
-            error_relation_stack = torch.stack(pooled_error_relations, dim=0)
-            centered_reference_errors = (
-                2.0
-                * reference_error_targets.to(
-                    device=error_relation_stack.device,
-                    dtype=error_relation_stack.dtype,
-                ).reshape(-1, 1)
-                - 1.0
-            )
-            if self.error_reference_aggregation == "mean":
-                error_reference_weights = torch.full_like(
-                    error_logits, 1.0 / max(1, error_logits.numel())
-                )
-            else:
-                error_gate_input = torch.cat(
-                    [error_relation_stack, centered_reference_errors], dim=1
-                )
-                error_gate_logits = self.error_reference_gate(
-                    error_gate_input
-                ).squeeze(-1)
-                error_reference_weights = torch.softmax(error_gate_logits, dim=0)
-            exemplar_error_logit = torch.sum(
-                error_reference_weights * error_logits
-            ).reshape(1)
-            exemplar_error_summary = torch.sum(
-                error_reference_weights.reshape(-1, 1) * error_relation_stack,
-                dim=0,
-                keepdim=True,
-            )
-
         if self.prediction_mode == "exemplar_only":
             final_prediction = exemplar_prediction
             fusion_weight_absolute = torch.zeros_like(final_prediction)
@@ -634,74 +319,13 @@ class MultiReferenceCrossAttentionHead(nn.Module):
             final_prediction = absolute_prediction.reshape(1)
             fusion_weight_absolute = torch.ones_like(final_prediction)
         else:
-            if absolute_prediction is None or absolute_pooled is None:
+            if absolute_prediction is None:
                 raise RuntimeError("fused prediction requested but absolute branch is disabled.")
-            if self.fusion_mode == "mean":
-                fusion_weight_absolute = torch.full_like(exemplar_prediction, 0.5)
-            else:
-                fusion_input = torch.cat(
-                    [
-                        absolute_pooled.reshape(1, -1),
-                        exemplar_summary.reshape(1, -1),
-                        absolute_prediction.reshape(1, 1),
-                        exemplar_prediction.reshape(1, 1),
-                    ],
-                    dim=1,
-                )
-                fusion_weight_absolute = torch.sigmoid(
-                    self.fusion_gate(fusion_input)
-                ).reshape(1)
+            fusion_weight_absolute = torch.full_like(exemplar_prediction, 0.5)
             final_prediction = (
                 fusion_weight_absolute * absolute_prediction.reshape(1)
                 + (1.0 - fusion_weight_absolute) * exemplar_prediction.reshape(1)
             )
-
-        error_logit: Optional[torch.Tensor] = None
-        error_fusion_weight_absolute: Optional[torch.Tensor] = None
-        if self.enable_error_prediction:
-            if self.error_prediction_mode == "exemplar_only":
-                error_logit = exemplar_error_logit
-                error_fusion_weight_absolute = torch.zeros_like(error_logit)
-            elif self.error_prediction_mode == "absolute_only":
-                if absolute_error_logit is None:
-                    raise RuntimeError(
-                        "absolute_only error prediction requested but the "
-                        "absolute branch is disabled."
-                    )
-                error_logit = absolute_error_logit
-                error_fusion_weight_absolute = torch.ones_like(error_logit)
-            else:
-                if (
-                    absolute_error_logit is None
-                    or absolute_error_pooled is None
-                    or exemplar_error_logit is None
-                    or exemplar_error_summary is None
-                ):
-                    raise RuntimeError(
-                        "Fused error prediction requires both error branches."
-                    )
-                if self.error_fusion_mode == "mean":
-                    error_fusion_weight_absolute = torch.full_like(
-                        exemplar_error_logit, 0.5
-                    )
-                else:
-                    error_fusion_input = torch.cat(
-                        [
-                            absolute_error_pooled.reshape(1, -1),
-                            exemplar_error_summary.reshape(1, -1),
-                            absolute_error_logit.reshape(1, 1),
-                            exemplar_error_logit.reshape(1, 1),
-                        ],
-                        dim=1,
-                    )
-                    error_fusion_weight_absolute = torch.sigmoid(
-                        self.error_fusion_gate(error_fusion_input)
-                    ).reshape(1)
-                error_logit = (
-                    error_fusion_weight_absolute * absolute_error_logit
-                    + (1.0 - error_fusion_weight_absolute)
-                    * exemplar_error_logit
-                )
 
         if not return_details:
             return final_prediction
@@ -723,118 +347,41 @@ class MultiReferenceCrossAttentionHead(nn.Module):
                 if absolute_pool_weights is not None and return_details
                 else None
             ),
-            "error_logit": error_logit,
-            "absolute_error_logit": absolute_error_logit,
-            "exemplar_error_logit": exemplar_error_logit,
-            "per_reference_error_logits": error_logits,
-            "error_reference_weights": error_reference_weights,
-            "error_fusion_weight_absolute": error_fusion_weight_absolute,
-            "error_fusion_weight_exemplar": (
-                1.0 - error_fusion_weight_absolute
-                if error_fusion_weight_absolute is not None
-                else None
-            ),
         }
 
 
 def _total_regression_loss(
     details: dict,
     target: torch.Tensor,
-    error_target: Optional[torch.Tensor],
     loss_fn: nn.Module,
     config: dict,
 ) -> torch.Tensor:
-    """Score-regression and binary-error objectives for all active branches."""
-    objective_mode = str(config.get("objective_mode", "joint")).strip().lower()
-    if objective_mode not in {"joint", "regression_only", "error_only"}:
-        raise ValueError(
-            "objective_mode must be 'joint', 'regression_only', or 'error_only'."
-        )
-
-    total = details["prediction"].sum() * 0.0
+    """Huber score loss plus, for Mean Fusion, the consistency penalty."""
     absolute_weight = float(config.get("absolute_aux_loss_weight", 0.0))
     exemplar_weight = float(config.get("exemplar_aux_loss_weight", 0.0))
     consistency_weight = float(config.get("consistency_loss_weight", 0.05))
     absolute_prediction = details.get("absolute_prediction")
     exemplar_prediction = details.get("exemplar_prediction")
 
-    if objective_mode != "error_only":
-        regression_total = loss_fn(details["prediction"], target)
-        if absolute_weight > 0.0 and absolute_prediction is not None:
-            regression_total = regression_total + absolute_weight * loss_fn(
-                absolute_prediction, target
-            )
-        if exemplar_weight > 0.0 and exemplar_prediction is not None:
-            regression_total = regression_total + exemplar_weight * loss_fn(
-                exemplar_prediction, target
-            )
-        if (
-            consistency_weight > 0.0
-            and absolute_prediction is not None
-            and exemplar_prediction is not None
-        ):
-            regression_total = regression_total + consistency_weight * torch.mean(
-                (absolute_prediction - exemplar_prediction) ** 2
-            )
-        total = total + float(
-            config.get("regression_loss_weight", 1.0)
-        ) * regression_total
-
-    if objective_mode != "regression_only":
-        error_logit = details.get("error_logit")
-        if error_target is None or error_logit is None:
-            raise ValueError(
-                "The selected objective requires an error target and active "
-                "error-prediction heads."
-            )
-        error_target = error_target.to(
-            device=error_logit.device, dtype=error_logit.dtype
+    total = details["prediction"].sum() * 0.0
+    regression_total = loss_fn(details["prediction"], target)
+    if absolute_weight > 0.0 and absolute_prediction is not None:
+        regression_total = regression_total + absolute_weight * loss_fn(
+            absolute_prediction, target
         )
-        pos_weight_value = float(config.get("error_pos_weight", 1.0))
-        pos_weight = torch.tensor(
-            [pos_weight_value], device=error_logit.device, dtype=error_logit.dtype
+    if exemplar_weight > 0.0 and exemplar_prediction is not None:
+        regression_total = regression_total + exemplar_weight * loss_fn(
+            exemplar_prediction, target
         )
-        error_total = F.binary_cross_entropy_with_logits(
-            error_logit, error_target, pos_weight=pos_weight
+    if (
+        consistency_weight > 0.0
+        and absolute_prediction is not None
+        and exemplar_prediction is not None
+    ):
+        regression_total = regression_total + consistency_weight * torch.mean(
+            (absolute_prediction - exemplar_prediction) ** 2
         )
-
-        absolute_error_weight = float(
-            config.get("absolute_error_aux_loss_weight", 0.0)
-        )
-        exemplar_error_weight = float(
-            config.get("exemplar_error_aux_loss_weight", 0.0)
-        )
-        error_consistency_weight = float(
-            config.get("error_consistency_loss_weight", 0.05)
-        )
-        absolute_error_logit = details.get("absolute_error_logit")
-        exemplar_error_logit = details.get("exemplar_error_logit")
-        if absolute_error_weight > 0.0 and absolute_error_logit is not None:
-            error_total = error_total + absolute_error_weight * (
-                F.binary_cross_entropy_with_logits(
-                    absolute_error_logit, error_target, pos_weight=pos_weight
-                )
-            )
-        if exemplar_error_weight > 0.0 and exemplar_error_logit is not None:
-            error_total = error_total + exemplar_error_weight * (
-                F.binary_cross_entropy_with_logits(
-                    exemplar_error_logit, error_target, pos_weight=pos_weight
-                )
-            )
-        if (
-            error_consistency_weight > 0.0
-            and absolute_error_logit is not None
-            and exemplar_error_logit is not None
-        ):
-            error_total = error_total + error_consistency_weight * torch.mean(
-                (
-                    torch.sigmoid(absolute_error_logit)
-                    - torch.sigmoid(exemplar_error_logit)
-                ) ** 2
-            )
-        total = total + float(config.get("error_loss_weight", 0.25)) * error_total
-
-    return total
+    return total + 1.0 * regression_total
 
 
 class X3DXSStage4MultiRefRegressor(nn.Module):

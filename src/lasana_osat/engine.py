@@ -12,7 +12,6 @@ from typing import Tuple
 import torch
 from tqdm import tqdm
 from torch.utils.data import DataLoader
-import torch.nn.functional as F
 import pandas as pd
 import numpy as np
 import torch.nn as nn
@@ -23,7 +22,6 @@ from lasana_osat.core import (
     freeze_batchnorm_stats,
     prepare_clips,
 )
-from lasana_osat.errors import compute_error_metrics
 
 
 def _backbone_features_no_grad(
@@ -77,8 +75,6 @@ def train_one_video(
     loss_fn: nn.Module,
     device: torch.device,
     config: dict,
-    duration_norm: Optional[torch.Tensor] = None,
-    error_target: Optional[torch.Tensor] = None,
     scaler=None,
 ) -> Tuple[
     float,
@@ -96,10 +92,6 @@ def train_one_video(
     _watchdog_touch(force=True)
     optimizer.zero_grad(set_to_none=True)
     target = target.to(device, non_blocking=True)
-    if error_target is not None:
-        error_target = error_target.to(device, non_blocking=True)
-    if duration_norm is not None:
-        duration_norm = duration_norm.to(device, non_blocking=True)
 
     target_feature_parts: List[torch.Tensor] = []
     for start in range(0, clips.shape[0], micro_batch):
@@ -127,16 +119,12 @@ def train_one_video(
             target_features,
             reference_bank["features"],
             reference_bank["scores_norm"],
-            target_duration_norm=duration_norm,
-            reference_durations_norm=reference_bank.get("durations_norm"),
-            reference_error_targets=reference_bank.get("error_targets"),
             return_details=True,
         )
         prediction = details["prediction"]
         loss = _total_regression_loss(
             details,
             target,
-            error_target,
             loss_fn,
             config,
         )
@@ -189,13 +177,10 @@ def predict_one_video(
     reference_bank: dict,
     device: torch.device,
     config: dict,
-    duration_norm: Optional[torch.Tensor] = None,
 ) -> Tuple[float, List[float], List[float], Dict[str, float]]:
     micro = max(1, int(config.get("micro_batch_size_nograd", 32)))
     amp_enabled = bool(config.get("amp", True))
     amp_dtype = str(config.get("amp_dtype", "bfloat16"))
-    if duration_norm is not None:
-        duration_norm = duration_norm.to(device, non_blocking=True)
 
     target_features = _backbone_features_no_grad(
         model=model,
@@ -213,9 +198,6 @@ def predict_one_video(
             target_features,
             reference_bank["features"],
             reference_bank["scores_norm"],
-            target_duration_norm=duration_norm,
-            reference_durations_norm=reference_bank.get("durations_norm"),
-            reference_error_targets=reference_bank.get("error_targets"),
             return_details=True,
         )
 
@@ -248,8 +230,6 @@ def build_reference_feature_bank(
     ids: List[str] = []
     raw_scores: List[float] = []
     normalized_scores: List[float] = []
-    normalized_durations: List[float] = []
-    error_targets: List[float] = []
     clip_counts: List[int] = []
 
     iterator = range(len(reference_dataset))
@@ -284,10 +264,6 @@ def build_reference_feature_bank(
         ids.append(str(sample["recording_id"]))
         raw_scores.append(float(sample["raw_target"].item()))
         normalized_scores.append(float(sample["target"].item()))
-        if "duration_norm" in sample:
-            normalized_durations.append(float(sample["duration_norm"].item()))
-        if "error_target" in sample:
-            error_targets.append(float(sample["error_target"].item()))
         clip_counts.append(int(sample["num_clips"]))
         del sample
         _watchdog_touch(force=True)
@@ -301,16 +277,6 @@ def build_reference_feature_bank(
         "features": feature_bank,
         "scores_norm": torch.tensor(
             normalized_scores, dtype=torch.float32, device=device
-        ),
-        "durations_norm": (
-            torch.tensor(normalized_durations, dtype=torch.float32, device=device)
-            if len(normalized_durations) == len(feature_bank)
-            else None
-        ),
-        "error_targets": (
-            torch.tensor(error_targets, dtype=torch.float32, device=device)
-            if len(error_targets) == len(feature_bank)
-            else None
         ),
         "scores_raw": raw_scores,
         "ids": ids,
@@ -356,8 +322,6 @@ def _run_loader(
         _watchdog_touch(force=True)
         clips = batch["clips"]
         target = batch["target"]
-        error_target = batch.get("error_target")
-        duration_norm = batch.get("duration_norm")
         if training:
             if loss_fn is None:
                 raise ValueError("loss_fn is required during training.")
@@ -370,8 +334,6 @@ def _run_loader(
                 loss_fn,
                 device,
                 config,
-                duration_norm=duration_norm,
-                error_target=error_target,
                 scaler=scaler,
             )
         else:
@@ -381,44 +343,15 @@ def _run_loader(
                 reference_bank,
                 device,
                 config,
-                duration_norm=duration_norm,
             )
             if loss_fn is not None:
                 target_device = target.to(device, non_blocking=True)
                 pred_device = torch.tensor(
                     [pred_norm], dtype=torch.float32, device=device
                 )
-                objective_mode = str(
-                    config.get("objective_mode", "joint")
-                ).strip().lower()
-                eval_loss = pred_device.sum() * 0.0
-                if objective_mode != "error_only":
-                    eval_loss = eval_loss + float(
-                        config.get("regression_loss_weight", 1.0)
-                    ) * loss_fn(pred_device, target_device)
-                if objective_mode != "regression_only":
-                    if error_target is None:
-                        raise ValueError("Error target is missing during evaluation.")
-                    error_logit = torch.tensor(
-                        [branch_details["error_logit"]],
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    error_target_device = error_target.to(
-                        device=device, dtype=torch.float32, non_blocking=True
-                    )
-                    pos_weight = torch.tensor(
-                        [float(config.get("error_pos_weight", 1.0))],
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    eval_loss = eval_loss + float(
-                        config.get("error_loss_weight", 0.25)
-                    ) * F.binary_cross_entropy_with_logits(
-                        error_logit,
-                        error_target_device,
-                        pos_weight=pos_weight,
-                    )
+                eval_loss = pred_device.sum() * 0.0 + 1.0 * loss_fn(
+                    pred_device, target_device
+                )
                 loss = float(eval_loss.detach().cpu())
             else:
                 loss = float("nan")
@@ -432,21 +365,6 @@ def _run_loader(
             "target": raw_target,
             "prediction": pred_raw,
             "normalized_prediction": pred_norm,
-            "error_name": str(config.get("error_name", "")),
-            "error_target": (
-                float(error_target.reshape(-1)[0].item())
-                if error_target is not None
-                else float("nan")
-            ),
-            "error_probability": float(
-                branch_details.get("error_probability", float("nan"))
-            ),
-            "error_prediction": int(
-                float(branch_details.get("error_probability", float("nan")))
-                >= float(config.get("error_threshold", 0.5))
-            ) if np.isfinite(
-                float(branch_details.get("error_probability", float("nan")))
-            ) else -1,
             "num_clips": int(batch["num_clips"]),
             "total_sequential_clips": int(
                 batch.get("total_sequential_clips", batch["num_clips"])
@@ -468,11 +386,6 @@ def _run_loader(
                     torch.tensor([float("nan")]),
                 ).reshape(-1)[0].item()
             ),
-            "duration_norm": (
-                float(duration_norm.reshape(-1)[0].item())
-                if duration_norm is not None
-                else float("nan")
-            ),
         }
         absolute_norm = float(branch_details.get("absolute_prediction_norm", float("nan")))
         exemplar_norm = float(branch_details.get("exemplar_prediction_norm", float("nan")))
@@ -490,16 +403,6 @@ def _run_loader(
         row["fusion_weight_exemplar"] = float(
             branch_details.get("fusion_weight_exemplar", float("nan"))
         )
-        for key in (
-            "error_logit",
-            "absolute_error_logit",
-            "absolute_error_probability",
-            "exemplar_error_logit",
-            "exemplar_error_probability",
-            "error_fusion_weight_absolute",
-            "error_fusion_weight_exemplar",
-        ):
-            row[key] = float(branch_details.get(key, float("nan")))
         for index, (reference_id, reference_raw, pair_prediction, weight) in enumerate(
             zip(
                 reference_bank["ids"],
@@ -513,11 +416,6 @@ def _run_loader(
             row[f"reference_{index}_score"] = float(reference_raw)
             row[f"reference_{index}_prediction"] = float(pair_prediction)
             row[f"reference_{index}_weight"] = float(weight)
-            reference_errors = reference_bank.get("error_targets")
-            if reference_errors is not None:
-                row[f"reference_{index}_error"] = float(
-                    reference_errors[index - 1].detach().cpu().item()
-                )
         rows.append(row)
         losses.append(loss)
         _watchdog_touch(force=True)
@@ -526,11 +424,4 @@ def _run_loader(
         raise RuntimeError("DataLoader produced no samples.")
     table = pd.DataFrame(rows)
     metrics = compute_metrics(table["target"], table["prediction"])
-    metrics.update(
-        compute_error_metrics(
-            table["error_target"],
-            table["error_probability"],
-            threshold=float(config.get("error_threshold", 0.5)),
-        )
-    )
     return float(np.nanmean(losses)), metrics, table

@@ -18,12 +18,8 @@ from lasana_osat.engine import _run_loader, build_reference_feature_bank
 
 class Experiment:
     name: str = ""
-    version: str = ""
     # Released GRS (standardized with training mean and population SD).
     target_name: str = "GRS"
-    # Error labels are loaded for GRS experiments because their datasets
-    # attach them to each sample; the paper runs are regression-only.
-    uses_error_labels: bool = True
     # Exponential smoothing of validation CCC for checkpoint selection
     # (0 = unsmoothed). The launcher's ``ccc_smoothing_factor`` overrides it.
     default_ccc_smoothing: float = 0.5

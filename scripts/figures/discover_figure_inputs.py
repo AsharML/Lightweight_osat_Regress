@@ -10,8 +10,8 @@ Typical use on Windows
 ----------------------
 
     python discover_lasana_figure_inputs.py ^
-        --results-root "D:/Ashar/LASANA_CSVs_Only" ^
-        --output-dir "D:/Ashar/LASANA_Figure_Inputs"
+        --results-root "RESULTS_ROOT" ^
+        --output-dir "FIGURE_INPUTS"
 
 The default primary seeds are 139, 358, and 605.  Override them when needed:
 

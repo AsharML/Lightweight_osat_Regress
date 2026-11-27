@@ -35,8 +35,8 @@ Examples
 --------
 
     python plot_lasana_figures_2_3.py ^
-        --catalogue-csv "D:/Ashar/LASANA_Figure_Inputs/lasana_figure_input_catalogue.csv" ^
-        --output-dir "D:/Ashar/LASANA_Paper_Figures"
+        --catalogue-csv "FIGURE_INPUTS/lasana_figure_input_catalogue.csv" ^
+        --output-dir "PAPER_FIGURES"
 
     python plot_lasana_figures_2_3.py --demo --output-dir demo_figures
 

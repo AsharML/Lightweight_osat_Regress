@@ -64,7 +64,6 @@ from lasana_osat.core import (
     discover_lasana_records,
     set_reproducible_seed,
 )
-from lasana_osat.errors import load_lasana_error_labels
 from lasana_osat.models import X3DXSStage4MultiRefRegressor
 from lasana_osat.references import choose_train_reference_bank
 from lasana_osat.runtime import (
@@ -78,16 +77,7 @@ from lasana_osat.training import (
     _restore_model_optimizer,
 )
 
-CODE_VERSION = "2026-11-26-lasana-unified-trainer-v1"
-
-# Representative LASANA error pooling per task (used only when error labels
-# are loaded; every paper configuration is regression-only).
-LASANA_BASELINE_ERROR_POOLING = {
-    "PegTransfer": "max",
-    "CircleCutting": "mean",
-    "BalloonResection": "mean",
-    "SutureAndKnot": "max",
-}
+CODE_VERSION = "2026-11-27-lasana-unified-trainer-v2"
 
 # Settings that must match a checkpoint before it is resumed. Experiments add
 # their own sampling and target keys.
@@ -107,22 +97,30 @@ BASE_CRITICAL_CONFIG_KEYS: Tuple[str, ...] = (
     "pooling_mode", "pooling_attention_hidden_dim", "pooling_attention_dropout",
     "regression_hidden_dim", "regression_dropout", "reference_aggregation",
     "reference_gate_hidden_dim", "reference_gate_dropout", "use_absolute_branch",
-    "duration", "duration_control", "use_duration_control",
-    "duration_embedding_dim", "duration_mean_train", "duration_std_train",
     "prediction_mode", "absolute_pooling_mode",
     "absolute_pooling_attention_hidden_dim", "absolute_pooling_attention_dropout",
-    "absolute_hidden_dim", "absolute_dropout", "fusion_mode",
-    "fusion_gate_hidden_dim", "fusion_gate_dropout", "absolute_aux_loss_weight",
-    "exemplar_aux_loss_weight", "enable_error_prediction", "objective_mode",
-    "error_name", "error_pooling_mode", "error_prediction_mode",
-    "error_hidden_dim", "error_dropout", "error_use_reference_label",
-    "error_reference_aggregation", "error_reference_gate_hidden_dim",
-    "error_reference_gate_dropout", "error_fusion_mode",
-    "error_fusion_gate_hidden_dim", "error_fusion_gate_dropout",
-    "error_loss_weight", "error_pos_weight", "absolute_error_aux_loss_weight",
-    "exemplar_error_aux_loss_weight", "error_consistency_loss_weight",
-    "error_threshold", "selection_metric", "ccc_smoothing_factor",
+    "absolute_hidden_dim", "absolute_dropout", "absolute_aux_loss_weight",
+    "exemplar_aux_loss_weight", "consistency_loss_weight", "ccc_smoothing_factor",
 )
+
+
+def _git_commit() -> Optional[str]:
+    """Commit of the checkout this code runs from (``+dirty`` with local edits)."""
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return commit + ("+dirty" if dirty else "")
 
 
 def get_experiment(name: str):
@@ -297,88 +295,6 @@ def _restore_selection_state(checkpoint: dict) -> Tuple[Optional[float], float]:
 # -----------------------------------------------------------------------------
 
 
-def _configure_objective(config: dict, experiment, task: str, root: str,
-                         records: Sequence[LasanaRecord],
-                         train_records_all: Sequence[LasanaRecord]) -> None:
-    """Resolve the regression/error objective and the selection metric."""
-    if not experiment.uses_error_labels:
-        config["objective_mode"] = "regression_only"
-        config["enable_error_prediction"] = False
-        config["selection_metric"] = "ccc"
-        config["error_pooling_mode"] = "mean"
-        config["error_name"] = "disabled"
-        return
-
-    error_labels, error_name = load_lasana_error_labels(
-        root, task, annotation_dir=config.get("annotation_dir")
-    )
-    missing = [r.recording_id for r in records if r.recording_id not in error_labels]
-    if missing:
-        raise KeyError(
-            f"Missing error labels for {len(missing)} discovered recordings. "
-            f"First: {missing[:10]}"
-        )
-    config["error_labels_by_id"] = error_labels
-    config["error_name"] = error_name
-    pooling = str(config.get("error_pooling_mode", "baseline")).strip().lower()
-    if pooling in {"baseline", "paper", "auto"}:
-        pooling = LASANA_BASELINE_ERROR_POOLING[task]
-    if pooling not in {"mean", "max"}:
-        raise ValueError("error_pooling_mode must be 'baseline', 'mean', or 'max'.")
-    config["error_pooling_mode"] = pooling
-
-    objective_mode = str(config.get("objective_mode", "regression_only")).strip().lower()
-    if objective_mode not in {"joint", "regression_only", "error_only"}:
-        raise ValueError(
-            "objective_mode must be 'joint', 'regression_only', or 'error_only'."
-        )
-    config["objective_mode"] = objective_mode
-    if objective_mode != "regression_only":
-        config["enable_error_prediction"] = True
-    elif "enable_error_prediction" not in config:
-        config["enable_error_prediction"] = False
-
-    values = np.asarray(
-        [error_labels[r.recording_id] for r in train_records_all], dtype=np.float64
-    )
-    requested = config.get("error_pos_weight", 1.0)
-    if isinstance(requested, str):
-        if requested.strip().lower() != "auto":
-            raise ValueError("error_pos_weight must be numeric or 'auto'.")
-        positives = int(np.sum(values == 1.0))
-        negatives = int(np.sum(values == 0.0))
-        if positives == 0:
-            raise RuntimeError("Training split contains no positive error examples.")
-        config["error_pos_weight"] = float(negatives / positives)
-    else:
-        config["error_pos_weight"] = float(requested)
-
-    selection_metric = str(
-        config.get(
-            "selection_metric",
-            "error_accuracy" if objective_mode == "error_only" else "ccc",
-        )
-    ).strip().lower()
-    aliases = {
-        "accuracy": "error_accuracy",
-        "balanced_accuracy": "error_balanced_accuracy",
-        "bacc": "error_balanced_accuracy",
-    }
-    selection_metric = aliases.get(selection_metric, selection_metric)
-    if selection_metric not in {"ccc", "error_accuracy", "error_balanced_accuracy"}:
-        raise ValueError(
-            "selection_metric must be 'ccc', 'error_accuracy', or "
-            "'error_balanced_accuracy'."
-        )
-    if selection_metric.startswith("error_") and not bool(
-        config.get("enable_error_prediction", True)
-    ):
-        raise ValueError(
-            "An error-based selection_metric requires enable_error_prediction=True."
-        )
-    config["selection_metric"] = selection_metric
-
-
 def _train_impl(config: dict) -> str:
     config = copy.deepcopy(config)
     experiment = get_experiment(config.get("experiment", "full_video"))
@@ -412,9 +328,7 @@ def _train_impl(config: dict) -> str:
     if not train_records_all or not val_records or not test_records:
         raise RuntimeError("Official LASANA train/val/test split is incomplete.")
 
-    _configure_objective(config, experiment, task, root, records, train_records_all)
-    selection_metric = str(config["selection_metric"])
-    objective_mode = str(config["objective_mode"])
+    selection_metric = "ccc"  # Section 2.7: validation CCC of the released GRS
 
     experiment.before_output(config, train_records_all, val_records, test_records)
     method_name = experiment.method_name(config, task, seed)
@@ -484,7 +398,7 @@ def _train_impl(config: dict) -> str:
         f"Augmentation: {str(config.get('augmentation_backend', 'gpu')).upper()} backend | "
         f"training probability={float(config.get('augmentation_probability', 0.9)):.2f}"
     )
-    print(f"Objective: {objective_mode} | selection={selection_metric} | device={device}")
+    print(f"Objective: GRS regression | selection=validation CCC | device={device}")
 
     _watchdog_touch(force=True)
     frame_dirs = experiment.prepare_frames(
@@ -497,11 +411,6 @@ def _train_impl(config: dict) -> str:
     _watchdog_touch(force=True)
     for line in experiment.describe_sampling(config):
         print(line)
-
-    # Duration statistics from official TRAIN recordings only.
-    train_duration_values = experiment.duration_seconds(train_records_all, frame_dirs, config)
-    config["duration_mean_train"] = float(np.mean(train_duration_values))
-    config["duration_std_train"] = max(float(np.std(train_duration_values, ddof=0)), 1e-8)
 
     score_mean, score_std = experiment.targets(train_records_all, frame_dirs, config)
     print(
@@ -554,12 +463,8 @@ def _train_impl(config: dict) -> str:
     max_epochs = int(config.get("max_epochs", 200))
     eval_every = max(1, int(config.get("eval_every", 2)))
     patience = int(config.get("patience", 15))
-    if selection_metric == "ccc":
-        smoothing = float(config.get("ccc_smoothing_factor", experiment.default_ccc_smoothing))
-        min_delta = float(config.get("selection_min_delta", 0.0))
-    else:
-        smoothing = float(config.get("error_selection_smoothing", 0.0))
-        min_delta = float(config.get("error_selection_min_delta", 0.0))
+    smoothing = float(config.get("ccc_smoothing_factor", experiment.default_ccc_smoothing))
+    min_delta = float(config.get("selection_min_delta", 0.0))
     if not 0.0 <= smoothing < 1.0:
         raise ValueError("ccc_smoothing_factor must be in [0, 1).")
     config["ccc_smoothing_factor"] = smoothing
@@ -726,10 +631,6 @@ def _train_impl(config: dict) -> str:
                         val_metrics = {
                             "mae": float("nan"), "spearman": float("nan"),
                             "pearson": float("nan"), "ccc": float("nan"),
-                            "error_accuracy": float("nan"),
-                            "error_balanced_accuracy": float("nan"),
-                            "error_sensitivity": float("nan"),
-                            "error_specificity": float("nan"),
                         }
                         improved = False
 
@@ -926,12 +827,11 @@ def _train_impl(config: dict) -> str:
     )
 
     config_for_output = copy.deepcopy(config)
-    config_for_output.pop("error_labels_by_id", None)
     summary = {
         "method_name": method_name,
         "experiment": experiment.name,
         "code_version": CODE_VERSION,
-        "experiment_version": experiment.version,
+        "git_commit": _git_commit(),
         "task": task,
         "camera": camera,
         "best_epoch": int(best_checkpoint["epoch"]),
@@ -951,12 +851,10 @@ def _train_impl(config: dict) -> str:
             "backbone_feature_dim": int(model.backbone.feature_dim),
             "absolute_branch": bool(config.get("use_absolute_branch", True)),
             "prediction_mode": config.get("prediction_mode"),
-            "fusion_mode": config.get("fusion_mode"),
+            "fusion_mode": "mean" if config.get("prediction_mode") == "fused" else None,
             "consistency_loss_weight": float(config.get("consistency_loss_weight", 0.0)),
             "absolute_aux_loss_weight": float(config.get("absolute_aux_loss_weight", 0.0)),
             "exemplar_aux_loss_weight": float(config.get("exemplar_aux_loss_weight", 0.0)),
-            "objective_mode": objective_mode,
-            "error_name": config.get("error_name"),
         },
         "sampling": experiment.sampling_summary(config),
         "recovery": {

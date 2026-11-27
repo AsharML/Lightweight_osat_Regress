@@ -21,9 +21,7 @@ CCC_SMOOTHING = 0.5
 FIXED_COUNT_CONFIG = {
     "experiment": "fixed_count",
     "ccc_smoothing_factor": CCC_SMOOTHING,
-    # Experiment and optimization overrides
-    "preset_name": "EX_ATTN_AUG90",
-    "objective_mode": "regression_only",
+    # Optimization overrides
     "backbone_learning_rate": 1e-5,
     "micro_batch_size_grad": 256,
     "micro_batch_size_nograd": 40,
@@ -37,7 +35,7 @@ FIXED_COUNT_CONFIG = {
     "start_from_best_model": True,
     "reuse_data_config_from_checkpoint": False,
 
-    # Selected trainer defaults. K=0 derives a separate budget for each task.
+    # Trainer defaults, listed for reference. K=0 derives each task's budget.
     # "duration_controlled_fixed_k": 0,
     # "duration_controlled_k_source_fps": 2.5,
     # "frames_per_clip": 4,
@@ -54,7 +52,6 @@ FIXED_COUNT_CONFIG = {
     # "attention_learning_rate": 1e-4,
     # "huber_delta": 0.5,
     # "max_epochs": 200,
-    # "selection_metric": "ccc",
     # "selection_min_delta": 0.0,
 }
 
@@ -90,7 +87,6 @@ def main() -> None:
     optional = parser.add_argument_group("optional run settings")
     optional.add_argument(
         "--preset",
-        "--head",
         choices=PRESETS,
         default=DEFAULT_PRESET,
         help="Fixed-count scoring formulation (default: direct).",

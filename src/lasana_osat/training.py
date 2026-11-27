@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Dict
 from typing import Optional
-import math
 import numpy as np
 import random
 import torch
@@ -60,34 +59,6 @@ def _extract_branch_details(details: dict) -> Dict[str, float]:
         )
     else:
         values["fusion_weight_exemplar"] = float("nan")
-    for key in (
-        "error_logit",
-        "absolute_error_logit",
-        "exemplar_error_logit",
-    ):
-        value = details.get(key)
-        scalar = (
-            float(value.detach().cpu().reshape(-1)[0].item())
-            if value is not None
-            else float("nan")
-        )
-        values[key] = scalar
-        probability_key = key.replace("logit", "probability")
-        values[probability_key] = (
-            float(1.0 / (1.0 + math.exp(-scalar)))
-            if np.isfinite(scalar)
-            else float("nan")
-        )
-    for key in (
-        "error_fusion_weight_absolute",
-        "error_fusion_weight_exemplar",
-    ):
-        value = details.get(key)
-        values[key] = (
-            float(value.detach().cpu().reshape(-1)[0].item())
-            if value is not None
-            else float("nan")
-        )
     return values
 
 

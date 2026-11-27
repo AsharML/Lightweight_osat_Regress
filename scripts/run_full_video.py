@@ -28,8 +28,6 @@ FULL_VIDEO_CONFIG = {
     "train_sample_ratio": 1.0,
     "eval_sample_ratio": 1.0,
     "augmentation_backend": "gpu",
-    "objective_mode": "regression_only",
-    "fusion_mode": "mean",  # Included in the watchdog's result names for all presets.
     # Clip starts (Section 2.3.1): random for training targets, fixed
     # midpoints for references, validation, and test.
     "train_sampling_policy": "random_stratified",
@@ -51,11 +49,9 @@ FULL_VIDEO_CONFIG = {
     "start_from_best_model": True,
     "reuse_data_config_from_checkpoint": False,
 
-    # Selected defaults inherited from the watchdog and X3D-XS utility.
+    # Trainer defaults, listed for reference.
     # "camera": "left",
     # "frame_grid_fps": 2.5,
-    # "enable_error_prediction": False,  # In regression_only mode.
-    # "duration_control": False,
     # "num_references": 3,
     # "reference_selection": "top",
     # "exclude_references_from_targets": True,
@@ -67,7 +63,6 @@ FULL_VIDEO_CONFIG = {
     # "exemplar_aux_loss_weight": 0.0,
     # "huber_delta": 0.5,
     # "max_epochs": 200,
-    # "selection_metric": "ccc",
     # "selection_min_delta": 0.0,
 }
 
@@ -78,7 +73,6 @@ PRESETS = {
         "consistency_loss_weight": 0.10,
     },
     "direct": {
-        "preset_name": "native_100pct_absolute_only_matched",
         "prediction_mode": "absolute_only",
         "use_absolute_branch": True,
         "consistency_loss_weight": 0.0,

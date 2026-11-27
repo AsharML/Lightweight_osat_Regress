@@ -1,62 +1,17 @@
-"""
-Stage-4 X3D-XS absolute + exemplar fusion for LASANA score regression and
-video-level error recognition.
+"""Full-video sampling (Sections 2.3.1 and 2.4-2.5).
 
-This is Step 6 in the proposed experimental sequence:
+Every recording is cut into four-frame clips on a 2.5-Hz grid, and the number
+of clips grows with recording length. Training targets draw one random clip
+start per temporal stratum each epoch; training references, validation and
+test use deterministic midpoint starts (``train_sampling_policy``,
+``reference_train_sampling_policy`` and ``eval_sampling_policy``). Training
+references keep ``train=True`` so their spatial augmentation is refreshed each
+epoch.
 
-    Stage-4 X3D-XS + absolute target branch + exemplar cross-attention fusion
-
-There is no TCN. Each video is represented as a sequence of native X3D-XS
-clip tokens. The original 2048-D pretrained X3D representation is retained,
-and a shared 2048->attention_dim projection creates target and reference
-tokens. The target tokens feed two branches:
-
-1. an absolute branch that predicts the score directly from the target video,
-2. an exemplar branch that uses multi-head cross-attention against labelled
-   training references and predicts reference-relative score differences.
-
-The same two visual branches also predict the representative binary LASANA
-error for the selected task. Error logits are fused separately from the score
-predictions. Duration is never supplied to the error heads. The script supports
-joint score/error training, score-only ablation, and error-only training that
-matches the LASANA benchmark objective and checkpoint-selection strategy.
-
-Backbone policy
----------------
-* X3D-XS stem and residual stages 1-3 are frozen.
-* X3D residual stage 4 and the original X3D head are trainable.
-* The attention/projection/pooling/regression modules are trainable.
-* Reference tokens are refreshed from the current shared backbone every epoch.
-  By default they are detached while each target video is optimized. This keeps
-  the exact two-pass feature-gradient method practical: Stage 4 is updated from
-  the target branch, while all references still use the same current backbone.
-
-Reference policy
-----------------
-* References are selected only from the official LASANA training split.
-* The default bank contains the highest-scoring training recordings.
-* Reference recordings are excluded from target training by default, avoiding
-  target/reference self-comparisons.
-* Validation and test labels are never used for reference selection.
-
-Sampling
---------
-The supplied runner uses the native X3D-XS temporal input convention:
-4 consecutive frames from a 2.5-Hz cached frame grid. Clip counts and sampling
-ratios come directly from the runner configuration.
-Clip-start policies can be configured independently of augmentation through
-``train_sampling_policy``, ``reference_train_sampling_policy``, and
-``eval_sampling_policy``. Each accepts ``random_stratified`` or
-``deterministic_stratified``. Defaults are random for training targets and
-deterministic for training references and evaluation. Training references keep
-``train=True`` so their augmentation is refreshed each epoch.
-
-Recovery
---------
-The code keeps the robust behaviour of the Stage-4 direct-regression script:
-atomic best/last checkpoints, epoch rollback, RNG restoration, loader timeout,
-worker fallback, crash reports, evaluation-only recovery, and visible final
-split progress.
+The model, references, optimization and checkpoint selection are shared with
+the other experiments through :mod:`lasana_osat.trainer`; ``prediction_mode``
+selects Direct Regression (``absolute_only``), Exemplar-Relative Regression
+(``exemplar_only``) or Mean Fusion + Consistency (``fused``).
 """
 
 from __future__ import annotations
@@ -69,8 +24,6 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-# Reuse the tested LASANA discovery/cache/dataset and robust loader utilities
-# from Step 2. Keep both files in the same directory.
 from lasana_osat.experiments.base import Experiment, require_x3d_xs
 from lasana_osat.runtime import (
     _watchdog_touch,
@@ -91,9 +44,6 @@ from lasana_osat.core import (
 )
 
 
-VERSION = "2026-10-24-exaqa-watchdog-configurable-stratified-v4"
-
-
 def _cache_lasana_frame_grids_with_heartbeat(
     records: Sequence[LasanaRecord],
     config: dict,
@@ -108,27 +58,6 @@ def _cache_lasana_frame_grids_with_heartbeat(
         )
         _watchdog_touch(force=True)
     return output
-
-
-# Representative error targets used by the LASANA paper (one per task).
-
-# The paper replaces global average pooling with global max pooling only for
-# the two brief, localized error events below.
-
-
-# -----------------------------------------------------------------------------
-# Reference selection
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Attention head: no TCN
-# -----------------------------------------------------------------------------
-
-
-# -----------------------------------------------------------------------------
-# Feature extraction, reference refresh, training, and prediction
-# -----------------------------------------------------------------------------
 
 
 def _normalize_sampling_policy(value: object) -> str:
@@ -245,27 +174,8 @@ class LasanaX3DVideoDatasetWithDuration(LasanaX3DVideoDataset):
             1e-8,
         )
         duration_seconds = float(len(files) / grid_fps)
-        duration_mean = float(
-            self.config.get("duration_mean_train", 0.0)
-        )
-        duration_std = max(
-            float(self.config.get("duration_std_train", 1.0)),
-            1e-8,
-        )
-        duration_norm = (duration_seconds - duration_mean) / duration_std
         sample["duration_seconds"] = torch.tensor(
             [duration_seconds], dtype=torch.float32
-        )
-        sample["duration_norm"] = torch.tensor(
-            [duration_norm], dtype=torch.float32
-        )
-        labels = self.config.get("error_labels_by_id", {})
-        if record.recording_id not in labels:
-            raise KeyError(
-                f"No LASANA error label was loaded for {record.recording_id!r}."
-            )
-        sample["error_target"] = torch.tensor(
-            [float(labels[record.recording_id])], dtype=torch.float32
         )
         return sample
 
@@ -301,7 +211,6 @@ class FullVideoExperiment(Experiment):
     """Full-video sampling: clip count grows with recording length (Section 2.3.1)."""
 
     name = "full_video"
-    version = VERSION
     default_ccc_smoothing = 0.5
     critical_config_keys = (
         "train_sampling_policy",
@@ -325,21 +234,11 @@ class FullVideoExperiment(Experiment):
         self._normalize_policies(config)
 
     def method_name(self, config: dict, task: str, seed: int) -> str:
-        duration_route = "both" if bool(
-            config.get(
-                "duration_control",
-                config.get("duration", config.get("use_duration_control", False)),
-            )
-        ) else "off"
         prediction_mode = str(config.get("prediction_mode", "fused")).lower()
-        fusion_mode = str(config.get("fusion_mode", "gated")).lower()
-        return (
-            f"ExAQA_{task}_{config['objective_mode']}_DUR{duration_route}_P2048_"
-            f"PRED{prediction_mode}_FUSE{fusion_mode}_seed{seed}"
-        )
+        return f"FullVideo_{task}_{prediction_mode}_seed{seed}"
 
     def default_output_root(self, root: str) -> Path:
-        return Path(root) / "Results_X3D_XS_Stage4_AbsExemplar_Fusion"
+        return Path(root) / "Results_FullVideo"
 
     def prepare_frames(self, *, records, train_records_all, val_records, test_records, config):
         return _cache_lasana_frame_grids_with_heartbeat(records, config)
