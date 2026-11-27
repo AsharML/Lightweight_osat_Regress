@@ -1,8 +1,30 @@
-# Paper 2 LASANA video regression experiments
+# Beyond Duration: scoring formulation and temporal sampling in video-based laparoscopic skill assessment
 
-Code for predicting the LASANA global rating score (GRS) from full-length
-left-camera recordings with a shared X3D-XS backbone, and for the
-duration-controlled analyses of Paper 2.
+Code for the manuscript *"Beyond Duration: A Controlled Evaluation of Scoring
+Formulation and Temporal Sampling in Video-Based Laparoscopic Skill
+Assessment"* (M. A. Jamal and M. Nazarahari, University of Alberta; not yet
+published).
+
+The study predicts the expert global rating score (GRS) of laparoscopic
+training recordings from the LASANA (Laparoscopic Skill Analysis and Assessment)
+benchmark with a shared X3D-XS video backbone, and asks what the reported
+agreement actually reflects:
+
+- **Scoring formulation.** Direct Regression, Exemplar-Relative Regression and
+  Mean Fusion + Consistency, compared on Balloon Resection, Peg Transfer and
+  Suture & Knot. Exemplar-Relative matched Direct Regression (mean CCC 0.86
+  with full-video input).
+- **Temporal sampling.** Full-video versus fixed-count clip sampling;
+  fixed-count sampling lowered agreement (pooled CCC -0.067 Direct, -0.089
+  Exemplar-Relative).
+- **Recording duration.** Duration-only OLS baselines and video prediction of
+  their residuals. Video added value beyond duration on Balloon Resection
+  (CCC 0.82-0.83 vs 0.37), but not on Peg Transfer or Suture & Knot.
+- **Cost.** 3.35 M parameters, about 98 GFLOPs per three-minute recording, and
+  under seven seconds on a CPU for a ten-minute video.
+
+Until the paper is published, please contact the authors before reusing the
+code or results.
 
 ## Quick start
 
@@ -252,9 +274,9 @@ python scripts/run_cpu_benchmark.py --mode benchmark --results-root RESULTS_ROOT
 
 Defaults: all four tasks, threads 1, 8 and 32, five timed trials per recording
 (median reported), and three training recordings per task (shortest, median,
-longest). Each run folder gets `cpu_inference_benchmark_v10/`; the combined
-`cpu_inference_benchmark_v10.xlsx`, `cpu_inference_by_length_v10.xlsx` and
-`S5_cpu_inference_v10.xlsx` (with a Markdown draft of the S5 text) go to
+longest). Each run folder gets `cpu_inference_benchmark/`; the combined
+`cpu_inference_benchmark.xlsx`, `cpu_inference_by_length.xlsx` and
+`S5_cpu_inference.xlsx` (with a Markdown draft of the S5 text) go to
 `RESULTS_ROOT`. `--mode workbook` rebuilds these from saved results. For stable
 timings, plug the machine in, use a high-performance power plan and close other
 heavy programs.

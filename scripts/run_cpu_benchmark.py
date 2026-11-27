@@ -2,7 +2,7 @@
 
 Times direct-from-video inference (decode, clips, X3D-XS, head) on the CPU
 and counts GFLOPs. Nothing is trained and no frame cache is written. Each
-run folder gets a ``cpu_inference_benchmark_v10/`` subfolder; the combined
+run folder gets a ``cpu_inference_benchmark/`` subfolder; the combined
 workbooks and the S5 report go to the results root.
 
 Modes:
@@ -31,12 +31,12 @@ from pathlib import Path  # noqa: E402
 from lasana_osat import cpu_benchmark  # noqa: E402
 
 TASKS = ["PegTransfer", "BalloonResection", "SutureAndKnot", "CircleCutting"]
-SUBDIR = "cpu_inference_benchmark_v10"
+SUBDIR = "cpu_inference_benchmark"
 
 
 def make_config(args, task_name, seed):
     results = Path(args.results_root)
-    sweep_path = results / "cpu_settings_sweep_v10.csv"
+    sweep_path = results / "cpu_settings_sweep.csv"
     return {
         "lasana_root": args.lasana_root,
         "output_root": str(results),
@@ -80,11 +80,11 @@ def make_config(args, task_name, seed):
 
 def build_outputs(results_root, run_dirs):
     results = Path(results_root)
-    cpu_benchmark.build_benchmark_workbook(run_dirs, results / "cpu_inference_benchmark_v10.xlsx", subdir=SUBDIR)
+    cpu_benchmark.build_benchmark_workbook(run_dirs, results / "cpu_inference_benchmark.xlsx", subdir=SUBDIR)
     cpu_benchmark.build_length_summary(
-        run_dirs, results / "cpu_inference_by_length_v10.xlsx", split_name="train", subdir=SUBDIR
+        run_dirs, results / "cpu_inference_by_length.xlsx", split_name="train", subdir=SUBDIR
     )
-    cpu_benchmark.build_s5_report(run_dirs, results / "S5_cpu_inference_v10.xlsx", split_name="train", subdir=SUBDIR)
+    cpu_benchmark.build_s5_report(run_dirs, results / "S5_cpu_inference.xlsx", split_name="train", subdir=SUBDIR)
 
 
 def main():
@@ -117,7 +117,7 @@ def main():
                 cpu_benchmark.benchmark_lasana_cpu_inference(make_config(args, task, seed))
                 # Refresh after every run so finished results are never lost.
                 cpu_benchmark.build_benchmark_workbook(
-                    run_dirs, Path(args.results_root) / "cpu_inference_benchmark_v10.xlsx", subdir=SUBDIR
+                    run_dirs, Path(args.results_root) / "cpu_inference_benchmark.xlsx", subdir=SUBDIR
                 )
     build_outputs(args.results_root, run_dirs)
 

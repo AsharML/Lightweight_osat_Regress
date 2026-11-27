@@ -29,8 +29,8 @@ quality is lost. ``match_cache_jpeg=True`` applies the same JPEG round trip in
 memory, which reproduces the cached frames exactly and is intended only as a
 parity check against the saved predictions.
 
-Timing definitions (v10)
-------------------------
+Timing definitions
+------------------
 * Timed unit = one end-to-end trial (``repeat_decode=True``, default): decode
   the source video onto the 2.5-Hz grid, resize and crop, assemble and
   normalize clips, X3D-XS encoding, and the prediction head, measured with one
@@ -47,7 +47,7 @@ Timing definitions (v10)
   ``warmup_videos`` recording(s) for each thread setting.
 * Reference caching (one-off): the checkpoint references are timed with the
   same trial protocol (no head).
-* ``repeat_decode=False`` restores the v9 behaviour (decode once, reuse it).
+* ``repeat_decode=False`` decodes once and reuses the frames.
 * Float32 on CPU without autocast. Decoding and inference run sequentially.
 * ``benchmark_subdir`` names the output folder inside each run folder, so a
   rerun does not overwrite earlier results.
@@ -165,7 +165,7 @@ from lasana_osat.references import choose_train_reference_bank
 from lasana_osat.trainer import CODE_VERSION as TRAINING_CODE_VERSION
 
 
-BENCHMARK_CODE_VERSION = "2026-11-27-lasana-cpu-direct-video-benchmark-v10"
+BENCHMARK_CODE_VERSION = "2026-11-27-lasana-cpu-direct-video-benchmark"
 
 _NORM_MEAN = torch.tensor([0.45, 0.45, 0.45], dtype=torch.float32).view(1, 3, 1, 1, 1)
 _NORM_STD = torch.tensor([0.225, 0.225, 0.225], dtype=torch.float32).view(1, 3, 1, 1, 1)
@@ -1020,7 +1020,7 @@ def _end_to_end_trial(
 
     With ``video=None`` the source file is decoded inside the trial (the default
     protocol). With a decoded ``video`` the earlier decode time is added instead
-    (the v9 behaviour, kept for comparison). ``bank=None`` encodes the clips only,
+    (decode once, kept for comparison). ``bank=None`` encodes the clips only,
     as for a reference recording.
     """
     start = time.perf_counter()
@@ -1433,7 +1433,7 @@ def _timed_reference_bank(
                     "first_decode_seconds_untimed": first_decode_seconds,
                     "repeat_decode": bool(repeat_decode),
                     **timing,
-                    # v9 column names, now medians across trials
+                    # medians across trials
                     "decode_seconds_excluded": timing["decode_seconds_median"],
                     "tensorize_seconds_excluded": timing["tensorize_seconds_median"],
                     "backbone_seconds": timing["backbone_seconds_median"],
@@ -1515,10 +1515,7 @@ def _benchmark_split(
         for thread_count, setting_config in thread_configs.items():
             thread_state.activate(thread_count, model, warm_video, protocol, setting_config)
             if index < max(0, int(warmup_videos)):
-                warm = _end_to_end_trial(
-                    model, record, protocol, config, setting_config, bank=bank, video=reuse_video
-                )
-                del warm
+                _end_to_end_trial(model, record, protocol, config, setting_config, bank=bank, video=reuse_video)
 
             trials: List[dict] = []
             prediction_norm = float("nan")
@@ -1573,7 +1570,7 @@ def _benchmark_split(
                     "first_decode_seconds_untimed": first_decode_seconds,
                     "repeat_decode": bool(repeat_decode),
                     **timing,
-                    # v9 column names, now medians across trials
+                    # medians across trials
                     "decode_seconds_excluded": timing["decode_seconds_median"],
                     "tensorize_seconds_excluded": timing["tensorize_seconds_median"],
                     "backbone_seconds": timing["backbone_seconds_median"],
@@ -2064,7 +2061,7 @@ def _readme_table(sweep: bool = False) -> pd.DataFrame:
             ("end_to_end_seconds", "Median wall-clock time of one complete scoring trial from the source file: decoding and 2.5-Hz frame-grid construction, clip assembly and normalization, X3D-XS encoding, and the prediction head."),
             ("end_to_end_seconds_min / _max / _trials", "Fastest and slowest timed trial, and every trial's end-to-end time."),
             ("end_to_end_percent_of_duration", "end_to_end_seconds as a percentage of the source video duration (frame count / fps)."),
-            ("decode_seconds_excluded", "Median decoding and 2.5-Hz frame-grid construction time per trial (name kept from v9; it is part of end_to_end_seconds)."),
+            ("decode_seconds_excluded", "Median decoding and 2.5-Hz frame-grid construction time per trial (it is part of end_to_end_seconds)."),
             ("tensorize_seconds_excluded", "Median clip assembly and normalization time per trial (part of end_to_end_seconds)."),
             ("inference_seconds", "Median backbone + head time (the model only)."),
             ("first_decode_seconds_untimed", "Decode time of the first, untimed read of the file (I/O warm-up); timed trials read the file from the OS cache."),

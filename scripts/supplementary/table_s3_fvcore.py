@@ -50,7 +50,7 @@ torch.set_grad_enabled(False)
 RESULTS_DIR = Path(".")  # set by --results-root
 SEED = 358  # set by --seed
 # Optional reference bank written by the CPU benchmark (real reference lengths)
-REFERENCE_BANK_SUBPATH = Path("cpu_inference_benchmark_v10") / "reference_bank_cpu.pt"
+REFERENCE_BANK_SUBPATH = Path("cpu_inference_benchmark") / "reference_bank_cpu.pt"
 
 # Task order and clip budgets K from manuscript Table 1
 TASKS: Dict[str, Dict[str, object]] = {
